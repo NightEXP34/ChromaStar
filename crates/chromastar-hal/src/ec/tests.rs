@@ -28,21 +28,21 @@ mod tests {
 
     fn telemetry_buf() -> Vec<u8> {
         let mut buf = vec![0u8; 256];
-        buf[2] = 0x09;
-        buf[3] = 0x60; // CPU 2400 RPM
-        buf[0x10] = 35;
+        buf[2] = 0x03;
+        buf[3] = 0x82; // raw tach 898 -> CPU 2401 RPM
+        buf[0x10] = 89; // 35%
         buf[0x12] = 52;
-        buf[4] = 0x08;
-        buf[5] = 0x34; // GPU1 2100 RPM
-        buf[0x13] = 30;
+        buf[4] = 0x04;
+        buf[5] = 0x03; // raw tach 1027 -> GPU1 2100 RPM
+        buf[0x13] = 76; // 30%
         buf[0x15] = 46;
-        buf[6] = 0x07;
-        buf[7] = 0xD0; // GPU2 2000 RPM
-        buf[0x16] = 28;
+        buf[6] = 0x04;
+        buf[7] = 0x38; // raw tach 1080 -> GPU2 1996 RPM
+        buf[0x16] = 71; // 28%
         buf[0x18] = 44;
-        buf[0x24] = 0x04;
-        buf[0x25] = 0xB0; // Sys 1200 RPM
-        buf[0x26] = 20;
+        buf[0x24] = 0x07;
+        buf[0x25] = 0x0C; // raw tach 1804 -> Sys 1195 RPM
+        buf[0x26] = 51; // 20%
         buf[0x28] = 40;
         buf
     }
@@ -51,14 +51,16 @@ mod tests {
     fn telemetry_parsing() {
         let p = profile();
         let snap = parse_telemetry_package(&telemetry_buf(), &p.fan_quirks, None).unwrap();
-        assert_eq!(snap.cpu.rpm, 2400);
+        assert_eq!(snap.cpu.rpm, 2401);
         assert_eq!(snap.cpu.duty_percent, 35);
         assert_eq!(snap.cpu.temp_c, 52);
         assert_eq!(snap.gpu1.rpm, 2100);
         assert_eq!(snap.gpu1.duty_percent, 30);
         assert_eq!(snap.gpu1.temp_c, 46);
-        assert_eq!(snap.gpu2.rpm, 2000);
-        assert_eq!(snap.sys.rpm, 1200);
+        assert_eq!(snap.gpu2.rpm, 1997);
+        assert_eq!(snap.gpu2.duty_percent, 28);
+        assert_eq!(snap.sys.rpm, 1195);
+        assert_eq!(snap.sys.duty_percent, 20);
         assert_eq!(snap.sys.temp_c, 40);
         assert!(!snap.cpu_temp_filtered);
     }
@@ -199,14 +201,14 @@ mod tests {
         assert!(ec.set_rgb_brightness(128).is_err());
         assert!(ec.set_gpu_mux_dchu(MuxMode::MsHybrid).is_err());
         let snap = ec.read_telemetry(None).unwrap();
-        assert_eq!(snap.cpu.rpm, 2400);
+        assert_eq!(snap.cpu.rpm, 2401);
     }
 
     #[test]
     fn read_telemetry_via_mock_default() {
         let mut ec = verified_ec().0;
         let snap = ec.read_telemetry(None).unwrap();
-        assert_eq!(snap.cpu.rpm, 2400);
+        assert_eq!(snap.cpu.rpm, 2401);
         assert_eq!(snap.cpu.duty_percent, 35);
         assert_eq!(snap.cpu.temp_c, 52);
         assert_eq!(snap.gpu1.rpm, 2100);
@@ -262,7 +264,8 @@ mod tests {
     fn mux_nvram_validation() {
         let p = profile();
         let spec = &p.mux_nvram;
-        let setup = vec![0u8; spec.expected_size as usize];
+        let mut setup = vec![0u8; spec.expected_size as usize];
+        setup[spec.offset as usize] = spec.mshybrid_value;
         let patched = validate_and_patch_mux_nvram(&setup, MuxMode::MsHybrid, 10, spec).unwrap();
         assert_eq!(patched[spec.offset as usize], 3);
         assert_eq!(patched.len(), 1204);
@@ -274,6 +277,37 @@ mod tests {
             validate_and_patch_mux_nvram(&vec![0u8; 1203], MuxMode::DgpuOnly, 50, spec),
             Err(HalError::NvramValidation(_))
         ));
+        // Unverified offset content (e.g. 0x00) must be rejected.
+        let mut bad = vec![0u8; spec.expected_size as usize];
+        bad[spec.offset as usize] = 0x00;
+        assert!(matches!(
+            validate_and_patch_mux_nvram(&bad, MuxMode::MsHybrid, 50, spec),
+            Err(HalError::NvramValidation(_))
+        ));
+    }
+
+    #[test]
+    fn parses_real_evol_p15_0x0c_snapshot() {
+        let p = profile();
+        let mut buf = vec![0u8; 256];
+        buf[..32].copy_from_slice(&[
+            0x00, 0x00, 0x01, 0xF5, 0x02, 0x02, 0x00, 0x00, 0xA3, 0x3D, 0x2C, 0x02, 0x01, 0x00,
+            0x00, 0x00, 0x8B, 0x35, 0x56, 0x8B, 0x3C, 0x43, 0x00, 0x3C, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x03, 0x00,
+        ]);
+        let snap = parse_telemetry_package(&buf, &p.fan_quirks, None).unwrap();
+        assert_eq!(snap.cpu.rpm, 4304);
+        assert_eq!(snap.cpu.duty_percent, 55);
+        assert_eq!(snap.cpu.temp_c, 86);
+        assert_eq!(snap.gpu1.rpm, 4195);
+        assert_eq!(snap.gpu1.duty_percent, 55);
+        assert_eq!(snap.gpu1.temp_c, 67);
+        assert_eq!(snap.gpu2.rpm, 0);
+        assert_eq!(snap.gpu2.duty_percent, 0);
+        assert_eq!(snap.gpu2.temp_c, 0);
+        assert_eq!(snap.sys.rpm, 0);
+        assert_eq!(snap.sys.duty_percent, 0);
+        assert_eq!(snap.sys.temp_c, 0);
     }
 
     #[test]

@@ -52,17 +52,18 @@ impl MockTransport {
         &self.recorded
     }
 
-    /// Default realistic 0x0C telemetry: CPU 2400 RPM / 35% / 52 C,
-    /// GPU1 2100 RPM / 30% / 46 C.
+    /// Default realistic 0x0C telemetry: CPU 2401 RPM / 35% / 52 C,
+    /// GPU1 2100 RPM / 30% / 46 C. Tach values are raw EC counts, duty
+    /// values are 0..255 PWM.
     fn default_telemetry_package() -> Vec<u8> {
         let mut buf = vec![0u8; 256];
-        buf[2] = 0x09;
-        buf[3] = 0x60; // 2400 RPM
-        buf[0x10] = 35;
+        buf[2] = 0x03;
+        buf[3] = 0x82; // raw tach 898 -> 2401 RPM
+        buf[0x10] = 89; // 35%
         buf[0x12] = 52;
-        buf[4] = 0x08;
-        buf[5] = 0x34; // 2100 RPM
-        buf[0x13] = 30;
+        buf[4] = 0x04;
+        buf[5] = 0x03; // raw tach 1027 -> 2100 RPM
+        buf[0x13] = 76; // 30%
         buf[0x15] = 46;
         buf
     }
@@ -111,12 +112,12 @@ mod win32 {
     extern "system" {
         pub fn CM_Get_Device_Interface_List_SizeW(
             len: *mut u32,
-            interface_class: *const u16,
+            interface_class: *const [u8; 16],
             device_info: *mut c_void,
             flags: u32,
         ) -> i32;
         pub fn CM_Get_Device_Interface_ListW(
-            interface_class: *const u16,
+            interface_class: *const [u8; 16],
             device_info: *mut c_void,
             buffer: *mut u16,
             buffer_len: u32,
@@ -156,28 +157,17 @@ pub struct WindowsAcpiBridgeTransport {
 }
 
 #[cfg(windows)]
-fn guid_to_wide(guid: &[u8; 16]) -> [u16; 16] {
-    // Windows GUID string layout: first three fields little-endian, rest big-endian.
-    let mut out = [0u16; 16];
-    out[0] = u16::from_le_bytes([guid[0], guid[1]]);
-    out[1] = u16::from_le_bytes([guid[2], guid[3]]);
-    out[2] = u16::from_le_bytes([guid[4], guid[5]]);
-    out[3] = u16::from_le_bytes([guid[6], guid[7]]);
-    out[4] = u16::from_be_bytes([guid[8], guid[9]]);
-    out[5] = u16::from_be_bytes([guid[10], guid[11]]);
-    out[6] = u16::from_be_bytes([guid[12], guid[13]]);
-    out[7] = u16::from_be_bytes([guid[14], guid[15]]);
-    out
-}
+unsafe impl Send for WindowsAcpiBridgeTransport {}
 
 #[cfg(windows)]
 impl WindowsAcpiBridgeTransport {
     pub fn open() -> Result<Self, HalError> {
+        use crate::protocol::ACPI_BRIDGE_INTERFACE_GUID_BYTES;
         use win32::*;
-        let guid = guid_to_wide(&ACPI_BRIDGE_INTERFACE_GUID_BYTES);
+        let guid = &ACPI_BRIDGE_INTERFACE_GUID_BYTES;
         let mut len: u32 = 0;
         let res = unsafe {
-            CM_Get_Device_Interface_List_SizeW(&mut len, guid.as_ptr(), std::ptr::null_mut(), 0)
+            CM_Get_Device_Interface_List_SizeW(&mut len, guid, std::ptr::null_mut(), 0)
         };
         if res != 0 {
             return Err(HalError::DeviceNotFound(format!(
@@ -187,7 +177,7 @@ impl WindowsAcpiBridgeTransport {
         }
         let mut buf = vec![0u16; len as usize];
         let res = unsafe {
-            CM_Get_Device_Interface_ListW(guid.as_ptr(), std::ptr::null_mut(), buf.as_mut_ptr(), len, 0)
+            CM_Get_Device_Interface_ListW(guid, std::ptr::null_mut(), buf.as_mut_ptr(), len, 0)
         };
         if res != 0 {
             return Err(HalError::DeviceNotFound(format!(
@@ -199,19 +189,34 @@ impl WindowsAcpiBridgeTransport {
         while pos + 1 < buf.len() {
             let end = buf[pos..].iter().position(|&c| c == 0).map(|i| pos + i).unwrap_or(buf.len());
             if end > pos {
-                let path: Vec<u16> = buf[pos..end].to_vec();
-                let handle = unsafe {
+                let mut path: Vec<u16> = buf[pos..end].to_vec();
+                path.push(0);
+                let invalid = -1isize as *mut std::ffi::c_void;
+                let mut handle = unsafe {
                     CreateFileW(
                         path.as_ptr(),
                         0xC000_0000, // GENERIC_READ | GENERIC_WRITE
                         3,           // FILE_SHARE_READ | FILE_SHARE_WRITE
                         std::ptr::null_mut(),
                         3,           // OPEN_EXISTING
-                        0x4000_0080,
+                        0x80,        // FILE_ATTRIBUTE_NORMAL
                         std::ptr::null_mut(),
                     )
                 };
-                if handle != std::ptr::null_mut() && handle != usize::MAX as *mut std::ffi::c_void {
+                if handle == invalid {
+                    handle = unsafe {
+                        CreateFileW(
+                            path.as_ptr(),
+                            0xC000_0000,
+                            3,
+                            std::ptr::null_mut(),
+                            3,
+                            0x4000_0080, // FILE_ATTRIBUTE_NORMAL | OpaqueDevice
+                            std::ptr::null_mut(),
+                        )
+                    };
+                }
+                if handle != std::ptr::null_mut() && handle != invalid {
                     return Ok(Self { handle });
                 }
             }
@@ -252,22 +257,26 @@ impl WindowsAcpiBridgeTransport {
 #[cfg(windows)]
 impl AcpiBridgeTransport for WindowsAcpiBridgeTransport {
     fn dsm_call(&mut self, command: u32, payload: &[u8]) -> Result<Vec<AcpiArg>, HalError> {
+        use crate::protocol::{self, DSM_OUTPUT_SIZE, IOCTL_ACPI_DSM};
         let input = protocol::build_dsm_input(command, payload)?;
         let out = self.ioctl(IOCTL_ACPI_DSM, &input, DSM_OUTPUT_SIZE as u32)?;
         protocol::parse_acpi_eval_output(&out)
     }
 
     fn read_app_settings(&mut self, page: u16, offset: u16, len: usize) -> Result<Vec<u8>, HalError> {
+        use crate::protocol::{self, IOCTL_APP_SETTINGS};
+        settings_bounds(page, offset, len)?;
         let input = protocol::build_app_settings_read_in();
-        let _ = (page, offset);
         let out = self.ioctl(IOCTL_APP_SETTINGS, &input, APP_SETTINGS_SIZE as u32)?;
-        if out.len() < len {
+        let start = ((page as usize) << 8) + offset as usize;
+        if out.len() < start + len {
             return Err(HalError::Protocol("app settings read returned short buffer".into()));
         }
-        Ok(out[..len].to_vec())
+        Ok(out[start..start + len].to_vec())
     }
 
     fn write_app_settings(&mut self, page: u16, offset: u16, data: &[u8]) -> Result<(), HalError> {
+        use crate::protocol::{self, IOCTL_APP_SETTINGS};
         let input = protocol::build_app_settings_write_in(page, offset, data)?;
         self.ioctl(IOCTL_APP_SETTINGS, &input, 0)?;
         Ok(())

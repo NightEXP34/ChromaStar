@@ -66,52 +66,43 @@ mod win32 {
 
     #[repr(C)]
     struct DevModeW {
-        dm_size: u32,
-        dm_driver1: [u16; 32],
-        dm_driver2: [u16; 32],
-        dm_key: u32,
-        dm_display_name: *mut u16,
-        dm_display_device_name: *mut u16,
-        dm_display_frequency: u32,
-        dm_position_x: u32,
-        dm_position_y: u32,
-        dm_display_width: u32,
-        dm_display_height: u32,
-        dm_display_flags: u32,
+        dm_device_name: [u16; 32],
+        dm_spec_version: u16,
+        dm_driver_version: u16,
+        dm_size: u16,
+        dm_driver_extra: u16,
+        dm_fields: u32,
+        dm_position_x: i32,
+        dm_position_y: i32,
         dm_display_orientation: u32,
-        dm_display_flex: u32,
+        dm_display_fixed_output: u32,
+        dm_color: i16,
+        dm_duplex: i16,
+        dm_y_resolution: i16,
+        dm_tt_option: i16,
+        dm_collate: i16,
+        dm_form_name: [u16; 32],
+        dm_log_pixels: u16,
+        dm_bits_per_pel: u32,
+        dm_pels_width: u32,
+        dm_pels_height: u32,
+        dm_display_flags: u32,
+        dm_display_frequency: u32,
+        dm_icm_method: u32,
+        dm_icm_intent: u32,
+        dm_media_type: u32,
+        dm_dither_type: u32,
         dm_reserved1: u32,
         dm_reserved2: u32,
-        dm_raster_op: u32,
-        dm_reserved3: u32,
-        dm_plane: u32,
-        dm_bpp: u16,
-        dm_bits: u16,
-        dm_pelscan: u32,
-        dm_pelscan_mask: u32,
-        dm_colormask: u32,
-        dm_colormask_red: u32,
-        dm_colormask_green: u32,
-        dm_colormask_blue: u32,
-        dm_colormask_reserved: u32,
-        dm_device_keys: u32,
-        dm_uv_offset: u32,
-        dm_gamma_size: u32,
-        dm_gamma1: *mut u32,
-        dm_gamma2: *mut u32,
-        dm_flags: u32,
-        dm_video_memory: u32,
-        dm_device_type: u32,
-        dm_type: u32,
-        dm_reserved: [u32; 4],
-        dm_size_first: u32,
-        dm_size_second: u32,
+        dm_panning_width: u32,
+        dm_panning_height: u32,
     }
 
     const CDS_TEST: u32 = 0x00000002;
     const CDS_UPDATEREGISTRY: u32 = 0x00000001;
     const ENUM_CURRENT_SETTINGS: u32 = 0xFFFFFFFF;
 
+    #[link(name = "user32")]
     extern "system" {
         fn EnumDisplaySettingsExW(device_name: *const u16, mode_num: u32, dev_mode: *mut DevModeW, flags: u32) -> i32;
         fn ChangeDisplaySettingsExW(device_name: *const u16, dev_mode: *mut DevModeW, hwnd: *mut c_void, flags: u32, lParam: *mut c_void) -> i32;
@@ -122,37 +113,37 @@ mod win32 {
     }
 
     fn fill_mode(dm: &mut DevModeW, width: u32, height: u32, refresh_hz: u32) {
-        dm.dm_display_width = width;
-        dm.dm_display_height = height;
+        dm.dm_pels_width = width;
+        dm.dm_pels_height = height;
         dm.dm_display_frequency = refresh_hz;
-        dm.dm_pelscan = height;
+        dm.dm_fields = 0x0008_0000 | 0x0010_0000 | 0x0040_0000;
     }
 
     pub fn list_display_state() -> anyhow::Result<super::DisplayState> {
         let mut current = None;
         let mut dm = init_dev_mode();
-        dm.dm_size = std::mem::size_of::<DevModeW>() as u32;
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
         if unsafe { EnumDisplaySettingsExW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm, 0) } != 0 {
             current = Some(DisplayMode {
-                width: dm.dm_display_width,
-                height: dm.dm_display_height,
+                width: dm.dm_pels_width,
+                height: dm.dm_pels_height,
                 refresh_hz: dm.dm_display_frequency,
-                bits_per_pixel: dm.dm_bpp as u32,
+                bits_per_pixel: dm.dm_bits_per_pel,
             });
         }
         let mut modes = Vec::new();
         let mut index = 0u32;
         loop {
             let mut dm = init_dev_mode();
-            dm.dm_size = std::mem::size_of::<DevModeW>() as u32;
+            dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
             if unsafe { EnumDisplaySettingsExW(std::ptr::null(), index, &mut dm, 0) } == 0 {
                 break;
             }
             modes.push(DisplayMode {
-                width: dm.dm_display_width,
-                height: dm.dm_display_height,
+                width: dm.dm_pels_width,
+                height: dm.dm_pels_height,
                 refresh_hz: dm.dm_display_frequency,
-                bits_per_pixel: dm.dm_bpp as u32,
+                bits_per_pixel: dm.dm_bits_per_pel,
             });
             index += 1;
         }
@@ -172,13 +163,13 @@ mod win32 {
         };
         super::validate_display_mode(&target, &state.modes)?;
         let mut dm = init_dev_mode();
-        dm.dm_size = std::mem::size_of::<DevModeW>() as u32;
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
         fill_mode(&mut dm, width, height, refresh_hz);
-        let test = unsafe { ChangeDisplaySettingsExW(std::ptr::null(), &mut dm, std::ptr::mut_null(), CDS_TEST, std::ptr::mut_null()) };
+        let test = unsafe { ChangeDisplaySettingsExW(std::ptr::null(), &mut dm, std::ptr::null_mut(), CDS_TEST, std::ptr::null_mut()) };
         if test != 0 {
             anyhow::bail!("CDS_TEST rejected {}x{}@{}Hz (code {})", width, height, refresh_hz, test);
         }
-        let applied = unsafe { ChangeDisplaySettingsExW(std::ptr::null(), &mut dm, std::ptr::mut_null(), CDS_UPDATEREGISTRY, std::ptr::mut_null()) };
+        let applied = unsafe { ChangeDisplaySettingsExW(std::ptr::null(), &mut dm, std::ptr::null_mut(), CDS_UPDATEREGISTRY, std::ptr::null_mut()) };
         if applied != 0 {
             anyhow::bail!("ChangeDisplaySettingsExW failed with code {}", applied);
         }

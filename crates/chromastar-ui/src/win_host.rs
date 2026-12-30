@@ -12,6 +12,9 @@ mod native {
     const WM_TRAYICON: u32 = 0x8001;
     const WM_DESTROY: u32 = 0x0002;
     const WM_COMMAND: u32 = 0x0111;
+    const WM_LBUTTONUP: usize = 0x0202;
+    const WM_RBUTTONUP: usize = 0x0205;
+    const WM_USER_TRAY_CLICK: u32 = 0x8002;
     const NIM_ADD: u32 = 0;
     const NIM_MODIFY: u32 = 1;
     const NIM_DELETE: u32 = 2;
@@ -47,6 +50,7 @@ mod native {
         sz_tip: [u16; 128],
     }
 
+    #[link(name = "user32")]
     extern "system" {
         fn RegisterClassExW(cls: *const WNDCLASSEXW) -> u16;
         fn CreateWindowExW(
@@ -55,17 +59,30 @@ mod native {
             parent: *mut c_void, menu: *mut c_void, instance: *mut c_void, param: *mut c_void,
         ) -> *mut c_void;
         fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
-        fn Shell_NotifyIconW(msg: u32, data: *const NotifyIconDataW) -> i32;
         fn CreatePopupMenu() -> *mut c_void;
         fn AppendMenuW(menu: *mut c_void, flags: u32, id: usize, text: *const u16) -> i32;
         fn TrackPopupMenu(
             menu: *mut c_void, flags: u32, x: i32, y: i32, n_reserved: i32,
             hwnd: *mut c_void, lparam: *mut c_void,
         ) -> i32;
+        fn DestroyMenu(menu: *mut c_void) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
         fn DestroyWindow(hwnd: *mut c_void) -> i32;
         fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
         fn GetCursorPos(pos: *mut Point) -> i32;
-        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, flags: u32) -> i32;
+        fn GetMessageW(msg: *mut WinMsg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+        fn TranslateMessage(msg: *const WinMsg) -> i32;
+        fn DispatchMessageW(msg: *const WinMsg) -> isize;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(msg: u32, data: *const NotifyIconDataW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     }
 
     #[repr(C)]
@@ -77,16 +94,21 @@ mod native {
         cb_wnd_extra: i32,
         h_instance: *mut c_void,
         h_icon: *mut c_void,
-        h_icon_sm: *mut c_void,
         h_cursor: *mut c_void,
         h_br_bg: *mut c_void,
         menu_name: *const u16,
         class_name: *const u16,
-        h_icon_sm_cx: *mut c_void,
+        h_icon_sm: *mut c_void,
     }
 
-    extern "system" {
-        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    #[repr(C)]
+    struct WinMsg {
+        hwnd: *mut c_void,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt: Point,
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -131,11 +153,14 @@ mod native {
                 .map(|d| format!("{}\\ChromaStar\\WebViewProfile", d))
                 .unwrap_or_else(|_| ".".to_string());
             let url = self.app_url();
-            let args = format!(
-                "--app={} --window-size=1180,780 --user-data-dir={}",
-                url, profile
-            );
-            match std::process::Command::new("msedge.exe").arg(args).spawn() {
+            match std::process::Command::new("msedge.exe")
+                .args([
+                    format!("--app={}", url),
+                    "--window-size=1180,780".to_string(),
+                    format!("--user-data-dir={}", profile),
+                ])
+                .spawn()
+            {
                 Ok(child) => self.edge.0 = Some(child),
                 Err(e) => eprintln!("failed to spawn msedge.exe: {}", e),
             }
@@ -188,7 +213,9 @@ mod native {
                 AppendMenuW(menu, MF_STRING, ID_QUIT as usize, wide("Quit").as_ptr());
                 let mut pos = Point { x: 0, y: 0 };
                 GetCursorPos(&mut pos);
+                SetForegroundWindow(hwnd);
                 TrackPopupMenu(menu, TPM_RIGHTBUTTON, pos.x, pos.y, 0, hwnd, std::ptr::null_mut());
+                DestroyMenu(menu);
             }
         }
 
@@ -204,12 +231,11 @@ mod native {
                     cb_wnd_extra: 0,
                     h_instance: instance,
                     h_icon: std::ptr::null_mut(),
-                    h_icon_sm: std::ptr::null_mut(),
                     h_cursor: std::ptr::null_mut(),
                     h_br_bg: std::ptr::null_mut(),
                     menu_name: std::ptr::null(),
                     class_name: class_name.as_ptr(),
-                    h_icon_sm_cx: std::ptr::null_mut(),
+                    h_icon_sm: std::ptr::null_mut(),
                 };
                 RegisterClassExW(&cls);
                 let hwnd = CreateWindowExW(
@@ -240,18 +266,22 @@ mod native {
                 }
 
                 loop {
-                    let msg = wait_message();
-                    match msg.0 {
-                        WM_TRAYICON => {
-                            if msg.1 == WM_RBUTTONUP as usize {
+                    let mut msg: WinMsg = unsafe { std::mem::zeroed() };
+                    let ret = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+                    if ret <= 0 {
+                        break;
+                    }
+                    match msg.message {
+                        WM_USER_TRAY_CLICK => {
+                            if msg.wparam == WM_RBUTTONUP {
                                 self.show_menu(hwnd);
-                            } else if msg.1 == WM_LBUTTONUP as usize {
+                            } else if msg.wparam == WM_LBUTTONUP {
                                 self.apply_action(TrayAction::ToggleWindow);
                                 update_tip(&mut nid, &self.controller);
                             }
                         }
                         WM_COMMAND => {
-                            let id = msg.1 as u32;
+                            let id = (msg.wparam & 0xFFFF) as u32;
                             let action = match id {
                                 ID_TOGGLE => Some(TrayAction::ToggleWindow),
                                 ID_SILENT => Some(TrayAction::SetProfile(chromastar_hal::ec::PowerProfile::Silent)),
@@ -274,7 +304,10 @@ mod native {
                             }
                         }
                         WM_DESTROY => break,
-                        _ => {}
+                        _ => {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
                     }
                 }
             }
@@ -300,26 +333,9 @@ mod native {
         unsafe { Shell_NotifyIconW(NIM_MODIFY, nid) };
     }
 
-    struct Msg(u32, usize);
-
-    unsafe fn wait_message() -> Msg {
-        let mut msg = [0isize; 4];
-        // GetMessageW blocks; loop until a message arrives.
-        loop {
-            let ret = GetMessageW(msg.as_mut_ptr(), std::ptr::null_mut(), 0, 0);
-            if ret != 0 || ret != -1 {
-                return Msg(msg[0] as u32, msg[1] as usize);
-            }
-        }
-    }
-
-    extern "system" {
-        fn GetMessageW(lp_msg: *mut isize, hwnd: *mut c_void, min: u32, max: u32) -> i32;
-    }
-
     unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize {
         if msg == WM_TRAYICON {
-            PostMessageW(hwnd, WM_COMMAND, lparam as usize, 0);
+            PostMessageW(hwnd, WM_USER_TRAY_CLICK, lparam as usize, 0);
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }

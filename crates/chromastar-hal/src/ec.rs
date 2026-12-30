@@ -126,6 +126,21 @@ pub fn sanitize_manual_duty(requested: u8, quirks: &FanQuirks) -> u8 {
     }
 }
 
+/// Clevo EC tach divisor: RPM = DIVISOR / raw_tach, rounded.
+pub const CLEVO_FAN_RPM_DIVISOR: u32 = 2_156_220;
+
+pub fn raw_tach_to_rpm(raw: u16) -> u16 {
+    if raw == 0 {
+        return 0;
+    }
+    let rpm = (CLEVO_FAN_RPM_DIVISOR + raw as u32 / 2) / raw as u32;
+    rpm.min(u16::MAX as u32) as u16
+}
+
+pub fn raw_duty_to_percent(raw: u8) -> u8 {
+    (((raw as u16) * 100 + 127) / 255) as u8
+}
+
 pub fn parse_telemetry_package(
     buf: &[u8],
     quirks: &FanQuirks,
@@ -144,23 +159,23 @@ pub fn parse_telemetry_package(
     };
     Ok(TelemetrySnapshot {
         cpu: FanTelemetry {
-            rpm: u16::from_be_bytes([buf[2], buf[3]]),
-            duty_percent: buf[0x10],
+            rpm: raw_tach_to_rpm(u16::from_be_bytes([buf[2], buf[3]])),
+            duty_percent: raw_duty_to_percent(buf[0x10]),
             temp_c: cpu_temp,
         },
         gpu1: FanTelemetry {
-            rpm: u16::from_be_bytes([buf[4], buf[5]]),
-            duty_percent: buf[0x13],
+            rpm: raw_tach_to_rpm(u16::from_be_bytes([buf[4], buf[5]])),
+            duty_percent: raw_duty_to_percent(buf[0x13]),
             temp_c: buf[0x15],
         },
         gpu2: FanTelemetry {
-            rpm: u16::from_be_bytes([buf[6], buf[7]]),
-            duty_percent: buf[0x16],
+            rpm: raw_tach_to_rpm(u16::from_be_bytes([buf[6], buf[7]])),
+            duty_percent: raw_duty_to_percent(buf[0x16]),
             temp_c: buf[0x18],
         },
         sys: FanTelemetry {
-            rpm: u16::from_be_bytes([buf[0x24], buf[0x25]]),
-            duty_percent: buf[0x26],
+            rpm: raw_tach_to_rpm(u16::from_be_bytes([buf[0x24], buf[0x25]])),
+            duty_percent: raw_duty_to_percent(buf[0x26]),
             temp_c: buf[0x28],
         },
         cpu_temp_filtered: filtered,
@@ -181,6 +196,20 @@ pub fn validate_and_patch_mux_nvram(
             "Setup variable is {} bytes, expected {}",
             setup_var.len(),
             spec.expected_size
+        )));
+    }
+    if spec.offset as usize >= setup_var.len() {
+        return Err(HalError::NvramValidation(format!(
+            "mux offset {} outside {}-byte setup variable",
+            spec.offset,
+            setup_var.len()
+        )));
+    }
+    let cur = setup_var[spec.offset as usize];
+    if cur != spec.mshybrid_value && cur != spec.dgpu_value {
+        return Err(HalError::NvramValidation(format!(
+            "byte at offset {} is 0x{:02X}, expected 0x{:02X} or 0x{:02X}",
+            spec.offset, cur, spec.mshybrid_value, spec.dgpu_value
         )));
     }
     let mut patched = setup_var.to_vec();

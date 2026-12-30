@@ -54,7 +54,6 @@ mod win32 {
     pub const SERVICE_START_PENDING: u32 = 0x2;
     pub const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: u32 = 1063;
 
-    pub type DwServiceStatus = u32;
     pub type ServiceStatusHandle = *mut c_void;
     pub type HandlerExRoutine =
         Option<unsafe extern "system" fn(u32, u32, *mut c_void, *mut c_void) -> u32>;
@@ -64,37 +63,42 @@ mod win32 {
         pub dw_service_type: u32,
         pub dw_current_state: u32,
         pub dw_controls_accepted: u32,
-        pub dw_wait_hint: u32,
-        pub dw_check_point: u32,
         pub dw_win32_exit_code: u32,
         pub dw_service_specific_exit_code: u32,
-        pub dw_check_point_count: u32,
+        pub dw_check_point: u32,
+        pub dw_wait_hint: u32,
+    }
+
+    #[repr(C)]
+    pub struct ServiceTableEntryW {
+        pub service_name: *const u16,
+        pub service_proc: Option<unsafe extern "system" fn(u32, *mut *mut u16)>,
     }
 
     #[link(name = "advapi32")]
     extern "system" {
         pub fn StartServiceCtrlDispatcherW(
             service_table: *const ServiceTableEntryW,
-        ) -> u32;
+        ) -> i32;
         pub fn RegisterServiceCtrlHandlerExW(
             name: *const u16,
             handler: HandlerExRoutine,
             context: *mut c_void,
         ) -> ServiceStatusHandle;
-        pub fn SetServiceStatus(handle: ServiceStatusHandle, status: *const ServiceStatus) -> u32;
+        pub fn SetServiceStatus(handle: ServiceStatusHandle, status: *const ServiceStatus) -> i32;
     }
 
-    #[repr(C)]
-    pub struct ServiceTableEntryW {
-        pub service_name: *const u16,
-        pub current_state: u32,
-        pub win32_exit_code: u32,
-        pub check_point: u32,
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetLastError() -> u32;
     }
 }
 
 #[cfg(windows)]
 use win32::*;
+
+#[cfg(windows)]
+pub const SERVICE_RUNNING: u32 = 0x4;
 
 #[cfg(windows)]
 struct ServiceContext {
@@ -108,8 +112,16 @@ struct ServiceContext {
 static SERVICE_CTX: OnceLock<Mutex<Option<ServiceContext>>> = OnceLock::new();
 
 #[cfg(windows)]
+static PENDING_RUN_FN: OnceLock<Mutex<Option<RunFn>>> = OnceLock::new();
+
+#[cfg(windows)]
 fn ctx() -> &'static Mutex<Option<ServiceContext>> {
     SERVICE_CTX.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(windows)]
+fn pending_run_fn() -> &'static Mutex<Option<RunFn>> {
+    PENDING_RUN_FN.get_or_init(|| Mutex::new(None))
 }
 
 #[cfg(windows)]
@@ -132,11 +144,10 @@ unsafe extern "system" fn service_handler(
                 dw_controls_accepted: SERVICE_ACCEPT_STOP
                     | SERVICE_ACCEPT_SHUTDOWN
                     | SERVICE_ACCEPT_POWEREVENT,
-                dw_wait_hint: 3000,
-                dw_check_point: 0,
                 dw_win32_exit_code: 0,
                 dw_service_specific_exit_code: 0,
-                dw_check_point_count: 0,
+                dw_check_point: 0,
+                dw_wait_hint: 3000,
             };
             unsafe { SetServiceStatus(sc.status_handle, &status) };
         }
@@ -155,34 +166,23 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Blocks in the SCM dispatcher loop until the service stops. `run_fn` receives
-/// the shutdown flag plus suspend/resume callbacks and must return once the
-/// engine has shut down (EC AUTO restored, worker joined).
 #[cfg(windows)]
-pub fn run_windows_service(run_fn: RunFn) -> anyhow::Result<()> {
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+    let name = wide(SERVICE_NAME);
+    let handle = RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_handler), std::ptr::null_mut());
+    if handle.is_null() {
+        return;
+    }
+
     let shutdown = Arc::new(AtomicBool::new(false));
-    let (suspend_cb, resume_cb): (Box<dyn Fn() + Send + Sync>, Box<dyn Fn() + Send + Sync>) =
-        (Box::new(|| {}), Box::new(|| {}));
     {
         let mut guard = ctx().lock().expect("service ctx poisoned");
         *guard = Some(ServiceContext {
-            status_handle: std::ptr::null_mut(),
+            status_handle: handle,
             shutdown: Arc::clone(&shutdown),
-            suspend_cb,
-            resume_cb,
+            suspend_cb: Box::new(|| {}),
+            resume_cb: Box::new(|| {}),
         });
-    }
-
-    let name = wide(SERVICE_NAME);
-    let handle = unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_handler), std::ptr::null_mut()) };
-    if handle.is_null() {
-        return Err(anyhow::anyhow!("RegisterServiceCtrlHandlerExW failed"));
-    }
-    {
-        let mut guard = ctx().lock().expect("service ctx poisoned");
-        if let Some(sc) = guard.as_mut() {
-            sc.status_handle = handle;
-        }
     }
 
     let mut status = ServiceStatus {
@@ -191,48 +191,58 @@ pub fn run_windows_service(run_fn: RunFn) -> anyhow::Result<()> {
         dw_controls_accepted: SERVICE_ACCEPT_STOP
             | SERVICE_ACCEPT_SHUTDOWN
             | SERVICE_ACCEPT_POWEREVENT,
-        dw_wait_hint: 3000,
-        dw_check_point: 0,
         dw_win32_exit_code: 0,
         dw_service_specific_exit_code: 0,
-        dw_check_point_count: 0,
+        dw_check_point: 0,
+        dw_wait_hint: 3000,
     };
-    unsafe { SetServiceStatus(handle, &status) };
+    SetServiceStatus(handle, &status);
 
-    let shutdown_for_run = Arc::clone(&shutdown);
-    let run_thread = std::thread::Builder::new()
-        .name("chromastar-run".into())
-        .spawn(move || run_fn(shutdown_for_run, suspend_cb, resume_cb))
-        .map_err(|e| anyhow::anyhow!("failed to spawn service run thread: {e}"))?;
+    status.dw_current_state = SERVICE_RUNNING;
+    status.dw_check_point = 0;
+    SetServiceStatus(handle, &status);
 
-    let table = [ServiceTableEntryW {
-        service_name: name.as_ptr(),
-        current_state: 0,
-        win32_exit_code: 0,
-        check_point: 0,
-    }];
-    let res = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
-    let dispatch_err = match res {
-        NO_ERROR => None,
-        ERROR_FAILED_SERVICE_CONTROLLER_CONNECT => {
-            Some(anyhow::anyhow!("not launched by the Service Control Manager; use --console"))
-        }
-        other => Some(anyhow::anyhow!("StartServiceCtrlDispatcherW failed: {other}")),
-    };
-
-    let run_result = run_thread.join();
-    let run_err = match run_result {
-        Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(anyhow::anyhow!(e)),
-        Err(_) => Some(anyhow::anyhow!("service run thread panicked")),
-    };
+    let run_fn = pending_run_fn()
+        .lock()
+        .expect("pending run fn poisoned")
+        .take();
+    if let Some(run_fn) = run_fn {
+        run_fn(Arc::clone(&shutdown), Box::new(|| {}), Box::new(|| {}));
+    }
 
     status.dw_current_state = SERVICE_STOPPED;
-    status.dw_win32_exit_code = 0;
-    unsafe { SetServiceStatus(handle, &status) };
+    SetServiceStatus(handle, &status);
+}
 
-    if let Some(e) = dispatch_err.or(run_err) {
-        return Err(e);
+/// Blocks in the SCM dispatcher loop until the service stops. `run_fn` receives
+/// the shutdown flag plus suspend/resume callbacks and must return once the
+/// engine has shut down (EC AUTO restored, worker joined).
+#[cfg(windows)]
+pub fn run_windows_service(run_fn: RunFn) -> anyhow::Result<()> {
+    *pending_run_fn()
+        .lock()
+        .expect("pending run fn poisoned") = Some(run_fn);
+
+    let name = wide(SERVICE_NAME);
+    let table = [
+        ServiceTableEntryW {
+            service_name: name.as_ptr(),
+            service_proc: Some(service_main),
+        },
+        ServiceTableEntryW {
+            service_name: std::ptr::null(),
+            service_proc: None,
+        },
+    ];
+    let res = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+    if res == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
+            return Err(anyhow::anyhow!(
+                "not launched by the Service Control Manager; use --console"
+            ));
+        }
+        return Err(anyhow::anyhow!("StartServiceCtrlDispatcherW failed: {}", err));
     }
     Ok(())
 }

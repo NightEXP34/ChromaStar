@@ -376,15 +376,23 @@ if ($devPath) {
             $detail = "DSM 0x0C ok, payload {0} bytes, raw {1} bytes saved for FANINFO2 offset verification" -f ($payloadHex.Length / 2), ($rawHex.Length / 2)
             if ($payloadHex.Length -ge 84) {
                 $b = @(); for ($i = 0; $i -lt $payloadHex.Length; $i += 2) { $b += [Convert]::ToByte($payloadHex.Substring($i, 2), 16) }
-                $cpuRpm = ($b[2] -shl 8) -bor $b[3]
-                $gpu1Rpm = ($b[4] -shl 8) -bor $b[5]
-                $gpu2Rpm = ($b[6] -shl 8) -bor $b[7]
-                $sysRpm = ($b[0x24] -shl 8) -bor $b[0x25]
+                $raw = ([int]$b[2] -shl 8) -bor [int]$b[3]
+                $cpuRpm = if ($raw -gt 0) { [int][Math]::Round(2156220.0 / $raw) } else { 0 }
+                $raw = ([int]$b[4] -shl 8) -bor [int]$b[5]
+                $gpu1Rpm = if ($raw -gt 0) { [int][Math]::Round(2156220.0 / $raw) } else { 0 }
+                $raw = ([int]$b[6] -shl 8) -bor [int]$b[7]
+                $gpu2Rpm = if ($raw -gt 0) { [int][Math]::Round(2156220.0 / $raw) } else { 0 }
+                $raw = ([int]$b[0x24] -shl 8) -bor [int]$b[0x25]
+                $sysRpm = if ($raw -gt 0) { [int][Math]::Round(2156220.0 / $raw) } else { 0 }
+                $cpuDuty = [int][Math]::Round($b[0x10] * 100.0 / 255.0)
+                $gpu1Duty = [int][Math]::Round($b[0x13] * 100.0 / 255.0)
+                $gpu2Duty = [int][Math]::Round($b[0x16] * 100.0 / 255.0)
+                $sysDuty = [int][Math]::Round($b[0x26] * 100.0 / 255.0)
                 $detail += ("; CPU {0} RPM duty {1}% {2}C | GPU1 {3} RPM duty {4}% {5}C | GPU2 {6} RPM duty {7}% {8}C | Sys {9} RPM duty {10}% {11}C" -f `
-                    $cpuRpm, $b[0x10], $b[0x12], `
-                    $gpu1Rpm, $b[0x13], $b[0x15], `
-                    $gpu2Rpm, $b[0x16], $b[0x18], `
-                    $sysRpm, $b[0x26], $b[0x28])
+                    $cpuRpm, $cpuDuty, $b[0x12], `
+                    $gpu1Rpm, $gpu1Duty, $b[0x15], `
+                    $gpu2Rpm, $gpu2Duty, $b[0x18], `
+                    $sysRpm, $sysDuty, $b[0x28])
             }
             Add-Check 4 'dchu_telemetry_0x0c' 'PASS' $detail
         } else {
@@ -515,10 +523,10 @@ try {
         $len = $hex.Length / 2
         $byte430 = if ($hex.Length -ge 862) { $hex.Substring(860, 2) } else { '??' }
         $Script:Snapshot.uefi = [ordered]@{ length = $len; hex = $hex; byteAt430 = $byte430; batteryPercent = $battery }
-        if ($len -eq 1204) {
+        if ($len -eq 1204 -and $byte430 -in @('02','03')) {
             Add-Check 10 'uefi_nvram_setup' 'PASS' ("Setup var length 1204; byte@430=0x{0} (0x03=MSHybrid, 0x02=dGPU); battery {1}%" -f $byte430, $battery)
         } else {
-            Add-Check 10 'uefi_nvram_setup' 'WARN' ("Setup var length {0} (expected 1204); byte@430=0x{1}; battery {2}%" -f $len, $byte430, $battery)
+            Add-Check 10 'uefi_nvram_setup' 'WARN' ("Setup var length {0} (expected 1204); byte@430=0x{1}; NVRAM MUX writes remain safely blocked until the exact offset for this BIOS version is verified; battery {2}%" -f $len, $byte430, $battery)
         }
     } else {
         Add-Check 10 'uefi_nvram_setup' 'WARN' ("{0} (elevation may be required); battery {1}%" -f $res, $battery)

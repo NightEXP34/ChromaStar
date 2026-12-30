@@ -201,6 +201,9 @@ fn gate_for(profile: &BoardProfile, mock: bool) -> BoardGateStatus {
         // Mock mode bypasses the SMBIOS gate so the CLI is usable anywhere.
         return BoardGateStatus::Verified;
     }
+    #[cfg(windows)]
+    let info = chromastar_hal::sys_win::read_windows_smbios().unwrap_or_default();
+    #[cfg(not(windows))]
     let info = SmbiosInfo::default();
     profile.gate_status(&info)
 }

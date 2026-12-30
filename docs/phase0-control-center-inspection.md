@@ -100,3 +100,11 @@ Confirmed on a real `COLORFUL P15 23`, BIOS `1.07.03RCOLO2`:
 - Zero `root\WMI` `*CLEVO*` classes exist on Windows. The Evol P15 is strictly pure DCHU (`AcpiBridge.sys`), validating direct IOCTL `0x00322400`/`0x0032240C` as the primary path.
 - `nvml.dll` confirmed at `C:\WINDOWS\System32\nvml.dll`; GPU confirmed `NVIDIA GeForce RTX 4060 Laptop GPU` (driver `621.40`).
 - The active Windows power scheme (`3577f47c-5c23-4c10-a786-5f74da31c259`, `Cool`) hides `PERFBOOSTMODE` and `PERFEPP` from `powercfg /q`; `powercfg /qh` or direct `powrprof.dll` `PowerWriteACValueIndex`/`PowerWriteDCValueIndex` is required.
+
+### Verified Hardware Verifier Results (PASS 8, WARN 2, FAIL 0)
+
+- Direct `AcpiBridge.sys` IOCTL (`\\?\ACPI#CLV0001#1#{86994c74-ad43-4812-b7e7-0c420b5c5fd7}`) succeeded on all 8 read-only calls (`0x0C`, `0x0D`, `0x11`, `0x12`, `0x5A`, `0x60`, `0x7A`, `AppSettings` pages 0–1) with zero `InsydeDCHU.dll` dependency.
+- `0x0C` (`FANINFO2`) verified real encoding: big-endian tach pairs at `+0x02/+0x04/+0x06/+0x24` are raw EC counts converted via `round(2156220 / raw)` (observed `0x01F5` -> 4304 RPM CPU, `0x0202` -> 4195 RPM GPU1), and duty bytes at `+0x10/+0x13/+0x16/+0x26` are 0–255 PWM converted via `round(raw * 100 / 255)` (observed `0x8B` = 139 -> 55%), cross-confirmed by `0x0D` default curves (`0x4C..0xFF`).
+- `0x0D[0x0F]` confirmed keyboard reported type `0x26` (38).
+- Display mode enumeration confirmed (`1920x1080@100`) and WebView2 Runtime registered (`WOW6432Node`).
+- UEFI NVRAM `Setup` variable on BIOS `1.07.03RCOLO2` is 1200 bytes (not 1204) with `byte@430 = 0x00` (not `0x02`/`0x03`). NVRAM MUX writes therefore remain safely blocked by both size and current-byte validation until the BIOS-specific offset is verified or DCHU `0x04 sub=0x16` is confirmed.
