@@ -1,0 +1,14 @@
+# Optional native WebView2/tray dependencies.
+# The default build stays offline-clean: these crates are NOT in Cargo.lock,
+# so `cargo test --offline --workspace` never needs to resolve them.
+# To enable the wry/tao/tray-icon based host instead of the raw Win32 host,
+# merge this into crates/chromastar-ui/Cargo.toml under [dependencies]
+# (Windows-only) and build with --features webview2-native:
+#
+# [target.'cfg(windows)'.dependencies]
+# wry = "0.46"
+# tao = "0.34"
+# tray-icon = "0.21"
+#
+# The default win_host.rs implementation needs none of these: it uses raw
+# user32.dll + shell32.dll bindings and launches msedge.exe --app=<url>.

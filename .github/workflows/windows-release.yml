@@ -1,0 +1,45 @@
+name: Windows Release
+
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  linux-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --workspace
+
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --workspace
+      - name: Build
+        run: cargo build --release --workspace
+      - name: Package
+        shell: pwsh
+        run: |
+          $stage = "stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/chromastar-svc.exe, target/release/chromastar-ui.exe, target/release/chromastar-cli.exe $stage
+          Copy-Item boards, web, installer, $stage -Recurse
+          New-Item -ItemType Directory -Force -Path "$stage/scripts" | Out-Null
+          Copy-Item scripts/windows-system-checker.ps1, scripts/windows-hw-verifier.ps1 "$stage/scripts"
+          Copy-Item verify-evol-p15.bat $stage
+          Get-ChildItem $stage -Recurse -File | ForEach-Object {
+            "{0,10} bytes  {1}" -f $_.Length, $_.FullName
+          }
+          Compress-Archive -Path "$stage/*" -DestinationPath ChromaStar-windows-x64.zip
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChromaStar-windows-x64
+          path: ChromaStar-windows-x64.zip

@@ -1,0 +1,18 @@
+[package]
+name = "chromastar-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "chromastar-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+serde_json = "1.0.151"
+anyhow = "1.0.104"
+chromastar-hal = { path = "../chromastar-hal" }
+
+[dev-dependencies]
+chromastar-svc = { path = "../chromastar-svc" }

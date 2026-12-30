@@ -1,0 +1,19 @@
+<!doctype html><html lang="id" data-skin="monostar" data-t="dark" data-mode="balanced"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ChromaStar</title>
+<link rel="stylesheet" href="styles.css">
+</head><body>
+
+<div class="demo row small" hidden><span class="mute">Simulasi state (bukan bagian app):</span><span class="row" id="sims"></span></div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><linearGradient id="spec" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#45d6c8"/><stop offset=".35" stop-color="#6d8cff"/><stop offset=".65" stop-color="#c36bff"/><stop offset="1" stop-color="#ffb45c"/></linearGradient></svg>
+<div class="window">
+ <div class="side"><div class="brand" id="brand"></div><nav id="nav" aria-label="Views"></nav></div>
+ <div class="main"><div class="title"><b id="vname"></b><div class="row" id="chips"></div></div>
+ <div id="banners"></div><div id="view"></div></div>
+</div>
+<div id="tray" hidden></div>
+<dialog id="dlg"></dialog>
+<div id="toast" role="status" hidden></div>
+<div id="tip" hidden></div>
+
+<script src="app.js"></script>
+</body></html>

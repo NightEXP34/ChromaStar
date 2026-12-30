@@ -1,0 +1,85 @@
+#Requires -RunAsAdministrator
+<#
+ChromaStar installer.
+Installs the ChromaStarSvc Windows service, copies binaries and assets,
+disables the conflicting OEM CCDCHUService, and registers the UI logon task.
+#>
+[CmdletBinding()]
+param(
+    [string]$InstallDir = "$env:ProgramFiles\ChromaStar",
+    [switch]$KeepOemService
+)
+
+$ErrorActionPreference = 'Stop'
+
+$ServiceName = 'ChromaStarSvc'
+$OemServiceName = 'CCDCHUService'
+$TaskName = 'ChromaStarUI'
+$DataDir = Join-Path $env:ProgramData 'ChromaStar'
+$SrcDir = Split-Path -Parent $PSScriptRoot
+
+function Test-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+if (-not (Test-Admin)) {
+    throw 'Administrator elevation required. Re-run from an elevated PowerShell.'
+}
+
+# WHQL driver check: AcpiBridge (ACPI\CLV0001) must be present. Never disable it.
+$driver = Get-CimInstance Win32_SystemDriver -Filter "Name='AcpiBridge'" -ErrorAction SilentlyContinue
+if (-not $driver) {
+    throw 'WHQL driver AcpiBridge (ACPI\CLV0001) is not installed. Install the driver package first.'
+}
+Write-Host "AcpiBridge driver found: State=$($driver.State), StartMode=$($driver.StartMode)"
+
+# OEM conflict: CCDCHUService (ACPI\CLV0002) also writes the EC. Disable it unless asked to keep.
+if (-not $KeepOemService) {
+    $oem = Get-Service -Name $OemServiceName -ErrorAction SilentlyContinue
+    if ($oem) {
+        if ($oem.Status -ne 'Stopped') {
+            Stop-Service -Name $OemServiceName -Force
+        }
+        Set-Service -Name $OemServiceName -StartupType Disabled
+        Write-Host "OEM service $OemServiceName stopped and disabled."
+    } else {
+        Write-Warning "OEM service $OemServiceName not found; nothing to disable."
+    }
+} else {
+    Write-Warning '-KeepOemService given: CCDCHUService left as-is. EC write conflicts are possible.'
+}
+
+# Copy payload.
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+foreach ($exe in 'chromastar-svc.exe', 'chromastar-ui.exe', 'chromastar-cli.exe') {
+    Copy-Item (Join-Path $SrcDir $exe) $InstallDir -Force
+}
+Copy-Item (Join-Path $SrcDir 'boards') $InstallDir -Recurse -Force
+Copy-Item (Join-Path $SrcDir 'web') $InstallDir -Recurse -Force
+
+# Service registration.
+$binPath = '"{0}\chromastar-svc.exe" --board "{0}\boards\evol-p15.json" --web-dir "{0}\web"' -f $InstallDir
+if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+    Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+    & sc.exe delete $ServiceName | Out-Null
+    Start-Sleep -Seconds 2
+}
+New-Service -Name $ServiceName -BinaryPathName $binPath `
+    -DisplayName 'ChromaStar Service' -Description 'ChromaStar EC control service' `
+    -StartupType Automatic -UserName 'LocalSystem'
+& sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/10000/""/0 | Out-Null
+Start-Service -Name $ServiceName
+Write-Host "Service $ServiceName installed and started."
+
+# UI logon task (runs unprivileged at interactive logon).
+$action = New-ScheduledTaskAction -Execute "$InstallDir\chromastar-ui.exe" `
+    -Argument '--start-minimized'
+$trigger = New-ScheduledTaskTrigger -AtLogOn
+$principal = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Users' -RunLevel Limited
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+    -Principal $principal -Force | Out-Null
+Write-Host "Scheduled task $TaskName registered for interactive logon."
+
+Write-Host "ChromaStar installed to $InstallDir"

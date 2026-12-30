@@ -1,0 +1,35 @@
+# Rust build outputs
+target/
+
+# Build artifacts / installers
+*.pdb
+*.msi
+
+# IDE / OS junk
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Proprietary OEM binaries and packages
+04_ControlCenter_7.022.zip
+*.zip
+*.cab
+*.hdr
+*.appxbundle
+*.appx
+*.msix
+*.dll
+*.sys
+*.cat
+*.exe
+
+# Local runtime state, verification outputs, and temporary handoff files
+dist/
+chromastar-data/
+ui-screenshots/
+ui-brief.md
+chromastar-ui-v5.html
+monostar.html
+evol-p15-hw-snapshot.*
+windows-check-report.*
+phase0-probe-report.txt

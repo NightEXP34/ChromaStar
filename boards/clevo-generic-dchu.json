@@ -1,0 +1,41 @@
+{
+  "id": "clevo-generic-dchu",
+  "display_name": "Generic Clevo DCHU (Read-Only Fallback)",
+  "verified": false,
+  "smbios": {
+    "system_product_patterns": ["NP5", "NP7", "NH5", "NH7", "V15", "V17"],
+    "baseboard_patterns": ["NP5", "NP7", "NH5", "NH7", "V15", "V17"],
+    "bios_vendor_patterns": ["INSYDE"]
+  },
+  "verified_bios_versions": [],
+  "ec_profiles": [
+    { "code": 0, "name": "Silent", "prochot_c": 90, "force_auto_fan_on_apply": false },
+    { "code": 1, "name": "Power Saving", "prochot_c": 85, "force_auto_fan_on_apply": false },
+    { "code": 2, "name": "Performance", "prochot_c": 98, "force_auto_fan_on_apply": true },
+    { "code": 3, "name": "Balanced", "prochot_c": 87, "force_auto_fan_on_apply": true }
+  ],
+  "fan_quirks": {
+    "gpu_fan_source": "FANINFO2",
+    "min_duty_percent": 25,
+    "clamp_low_band_min": 13,
+    "clamp_low_band_max": 24,
+    "resume_glitch_temp_c": 1,
+    "thermal_handoff_c": 95,
+    "thermal_resume_c": 90,
+    "max_consecutive_errors": 3
+  },
+  "keyboard": {
+    "reported_type": 38,
+    "mapped_type": 6,
+    "zones": 1
+  },
+  "mux_nvram": {
+    "variable_name": "Setup",
+    "guid": "{a04a27f4-df00-4d42-b552-39511302113d}",
+    "expected_size": 1204,
+    "offset": 430,
+    "mshybrid_value": 3,
+    "dgpu_value": 2,
+    "min_battery_percent": 10
+  }
+}
