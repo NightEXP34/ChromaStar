@@ -111,6 +111,52 @@ pub struct GpuTelemetry {
     pub source: String,
 }
 
+/// Classifies the active GPU MUX topology from present Display-class PnP IDs.
+pub fn classify_mux_from_display_ids(ids: &[String]) -> Option<crate::ec::MuxMode> {
+    let mut has_nvidia = false;
+    let mut has_igpu = false;
+    for id in ids {
+        let up = id.to_ascii_uppercase();
+        if up.contains("VEN_10DE") {
+            has_nvidia = true;
+        }
+        if up.contains("VEN_8086") || up.contains("VEN_1002") {
+            has_igpu = true;
+        }
+    }
+    if has_nvidia && has_igpu {
+        Some(crate::ec::MuxMode::MsHybrid)
+    } else if has_nvidia {
+        Some(crate::ec::MuxMode::DgpuOnly)
+    } else {
+        None
+    }
+}
+
+/// Parses `PD_MostRecentPowerState` (offset +4, u32) from `CM_POWER_DATA`.
+/// `PowerDeviceD0=1`, `D1=2`, `D2=3`, `D3=4`. Returns `Some(true)` when in D3.
+pub fn parse_d3_from_power_data(buf: &[u8]) -> Option<bool> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let state = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    if state == 0 {
+        None
+    } else {
+        Some(state >= 4)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_gpu_mux_mode() -> Option<crate::ec::MuxMode> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn is_nvidia_dgpu_in_d3() -> bool {
+    false
+}
+
 #[cfg(not(windows))]
 pub fn read_windows_smbios() -> Result<SmbiosInfo, HalError> {
     Err(HalError::DeviceNotFound(
@@ -527,10 +573,141 @@ mod win {
         })
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DevPropKey {
+        fmtid: Guid,
+        pid: u32,
+    }
+
+    const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x0000_0100;
+    const CM_GETIDLIST_FILTER_CLASS: u32 = 0x0000_0200;
+    const DISPLAY_CLASS_GUID: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+    const DEVPKEY_DEVICE_POWER_DATA: DevPropKey = DevPropKey {
+        fmtid: Guid {
+            data1: 0xa45c_254e,
+            data2: 0xdf1c,
+            data3: 0x4efd,
+            data4: [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0],
+        },
+        pid: 32,
+    };
+
+    #[link(name = "cfgmgr32")]
+    extern "system" {
+        fn CM_Get_Device_ID_List_SizeW(
+            pul_len: *mut u32,
+            psz_filter: *const u16,
+            ul_flags: u32,
+        ) -> i32;
+        fn CM_Get_Device_ID_ListW(
+            psz_filter: *const u16,
+            buffer: *mut u16,
+            buffer_len: u32,
+            ul_flags: u32,
+        ) -> i32;
+        fn CM_Locate_DevNodeW(
+            pdn_dev_inst: *mut u32,
+            p_device_id: *const u16,
+            ul_flags: u32,
+        ) -> i32;
+        fn CM_Get_DevNode_PropertyW(
+            dn_dev_inst: u32,
+            property_key: *const DevPropKey,
+            property_type: *mut u32,
+            property_buffer: *mut u8,
+            property_buffer_size: *mut u32,
+            ul_flags: u32,
+        ) -> i32;
+    }
+
+    fn list_present_display_device_ids() -> Vec<String> {
+        let filter = wide(DISPLAY_CLASS_GUID);
+        let flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
+        let mut len: u32 = 0;
+        let rc = unsafe { CM_Get_Device_ID_List_SizeW(&mut len, filter.as_ptr(), flags) };
+        if rc != 0 || len == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u16; len as usize];
+        let rc = unsafe { CM_Get_Device_ID_ListW(filter.as_ptr(), buf.as_mut_ptr(), len, flags) };
+        if rc != 0 {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let end = buf[pos..]
+                .iter()
+                .position(|&c| c == 0)
+                .map(|i| pos + i)
+                .unwrap_or(buf.len());
+            if end == pos {
+                break;
+            }
+            ids.push(String::from_utf16_lossy(&buf[pos..end]));
+            pos = end + 1;
+        }
+        ids
+    }
+
+    pub fn detect_gpu_mux_mode() -> Option<crate::ec::MuxMode> {
+        let ids = list_present_display_device_ids();
+        classify_mux_from_display_ids(&ids)
+    }
+
+    pub fn is_nvidia_dgpu_in_d3() -> bool {
+        let ids = list_present_display_device_ids();
+        let Some(nv_id) = ids.into_iter().find(|id| id.to_ascii_uppercase().contains("VEN_10DE")) else {
+            return false;
+        };
+        let wide_id = wide(&nv_id);
+        let mut dev_inst: u32 = 0;
+        if unsafe { CM_Locate_DevNodeW(&mut dev_inst, wide_id.as_ptr(), 0) } != 0 {
+            return false;
+        }
+        let mut prop_type: u32 = 0;
+        let mut buf = [0u8; 64];
+        let mut size = buf.len() as u32;
+        let rc = unsafe {
+            CM_Get_DevNode_PropertyW(
+                dev_inst,
+                &DEVPKEY_DEVICE_POWER_DATA,
+                &mut prop_type,
+                buf.as_mut_ptr(),
+                &mut size,
+                0,
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        parse_d3_from_power_data(&buf[..(size as usize).min(buf.len())]).unwrap_or(false)
+    }
+
     static NVML: std::sync::OnceLock<std::sync::Mutex<Option<crate::nvml::NvmlMonitor>>> =
         std::sync::OnceLock::new();
 
     pub fn read_gpu_telemetry() -> GpuTelemetry {
+        let d3 = is_nvidia_dgpu_in_d3();
+        if d3 {
+            if let Some(slot) = NVML.get() {
+                if let Ok(guard) = slot.lock() {
+                    if let Some(m) = guard.as_ref() {
+                        return m.poll(true);
+                    }
+                }
+            }
+            return GpuTelemetry {
+                available: true,
+                d3cold_suspended: true,
+                name: None,
+                temp_c: None,
+                utilization_pct: None,
+                power_mw: None,
+                source: "d3cold-skip".into(),
+            };
+        }
         let slot = NVML.get_or_init(|| std::sync::Mutex::new(crate::nvml::NvmlMonitor::new().ok()));
         match slot.lock() {
             Ok(guard) => match guard.as_ref() {
@@ -618,10 +795,35 @@ mod tests {
         let truncated = &raw[..raw.len() - 4];
         assert!(parse_smbios_raw_table(truncated).is_err());
     }
+
+    #[test]
+    fn classifies_mux_topology_from_display_ids() {
+        let hybrid = vec![
+            r"PCI\VEN_8086&DEV_A7A8&SUBSYS_26A11558".to_string(),
+            r"PCI\VEN_10DE&DEV_28A0&SUBSYS_26A11558".to_string(),
+        ];
+        assert_eq!(classify_mux_from_display_ids(&hybrid), Some(crate::ec::MuxMode::MsHybrid));
+        let dgpu = vec![r"PCI\VEN_10DE&DEV_28A0&SUBSYS_26A11558".to_string()];
+        assert_eq!(classify_mux_from_display_ids(&dgpu), Some(crate::ec::MuxMode::DgpuOnly));
+        let igpu_only = vec![r"PCI\VEN_8086&DEV_A7A8".to_string()];
+        assert_eq!(classify_mux_from_display_ids(&igpu_only), None);
+    }
+
+    #[test]
+    fn parses_d3_from_cm_power_data() {
+        let mut d0 = [0u8; 56];
+        d0[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(parse_d3_from_power_data(&d0), Some(false));
+        let mut d3 = [0u8; 56];
+        d3[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(parse_d3_from_power_data(&d3), Some(true));
+        assert_eq!(parse_d3_from_power_data(&[0u8; 4]), None);
+    }
 }
 
 #[cfg(windows)]
 pub use win::{
-    read_battery_percent, read_gpu_telemetry, read_power_settings_summary, read_uefi_setup_variable,
-    read_windows_smbios, set_cpu_turbo_boost_mode, set_epp, write_uefi_setup_variable,
+    detect_gpu_mux_mode, is_nvidia_dgpu_in_d3, read_battery_percent, read_gpu_telemetry,
+    read_power_settings_summary, read_uefi_setup_variable, read_windows_smbios,
+    set_cpu_turbo_boost_mode, set_epp, write_uefi_setup_variable,
 };

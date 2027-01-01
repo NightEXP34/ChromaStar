@@ -3,6 +3,7 @@ pub mod ec;
 pub mod error;
 pub mod fan_curve;
 pub mod nvml;
+pub mod privacy;
 pub mod protocol;
 pub mod sys_win;
 pub mod transport;

@@ -5,6 +5,10 @@
 
 const $ = (s) => document.querySelector(s);
 const DEMO_MODE = new URLSearchParams(location.search).get('demo') === '1';
+const UI_BRIDGE_PARAM = new URLSearchParams(location.search).get('ui');
+const UI_BRIDGE = UI_BRIDGE_PARAM
+  ? ('http://' + UI_BRIDGE_PARAM.replace(/^https?:\/\//, '').replace(/\/$/, ''))
+  : 'http://127.0.0.1:17421';
 
 const hx = (r, o = 0) => Array.from({ length: 6 }, (_, i) => { const a = (i * 60 - 90 + o) * Math.PI / 180; return (r * Math.cos(a)).toFixed(1) + ' ' + (r * Math.sin(a)).toFixed(1); }).join('L');
 const st = (R, n) => Array.from({ length: 10 }, (_, i) => { const a = (i * 36 - 90) * Math.PI / 180, r = i % 2 ? n : R; return (r * Math.cos(a)).toFixed(1) + ' ' + (r * Math.sin(a)).toFixed(1); }).join('L');
@@ -32,10 +36,15 @@ const S = {
   curve: { cpu: [[30, 25], [50, 30], [65, 45], [80, 70], [92, 100]], gpu: [[30, 25], [55, 30], [70, 50], [82, 75], [90, 100]] },
   ct: 'cpu', hys: 3, poll: 2, curveOn: false, curveName: '',
   rgb: '#3b82f6', bright: 80, effect: 'breath', sleep: 180, fnlock: false, winoff: false, swap: false,
-  chg: true, start: 60, stop: 80, hz: 144, dpi: 125, mux: 'mshybrid', pending: null,
+  chg: true, start: 60, stop: 80,
+  hz: 100, hzOptions: [60, 100, 144], displayRes: '',
+  dpi: 100, dpiOptions: [100, 125, 150, 175],
+  uiBridgeOnline: false,
+  cam: true, camAvail: false, mic: true, micAvail: false,
+  mux: 'mshybrid', detectedMux: null, pending: null, dchuMuxSupported: true,
   bat: 74, antidust: false,
   gpuName: 'RTX 4060', gpuAvail: false, gpuUtil: null, gpuPower: null, d3cold: false,
-  nvramAvail: true, nvramSize: null, nvramExpected: 1204,
+  nvramAvail: false, nvramCompatible: false, nvramSize: null, nvramExpected: 1204,
   custom: [{ name: 'Kuliah', ec_profile: 'powersave', turbo_mode: 0, epp: 80, fan_mode: 'auto' }],
   snaps: ['Default', 'Gaming malam'],
   savedCurves: [], savedCurve: '',
@@ -93,6 +102,68 @@ async function apiFetch(method, path, body) {
     throw e;
   }
   return data;
+}
+
+async function uiFetch(method, path, body) {
+  const headers = { 'X-ChromaStar': '1', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) };
+  let res;
+  try {
+    res = await fetch(UI_BRIDGE + path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  } catch (err) {
+    S.uiBridgeOnline = false;
+    throw new Error('chromastar-ui bridge tidak aktif (' + method + ' ' + path + ')');
+  }
+  S.uiBridgeOnline = true;
+  let data = null;
+  try { data = await res.json(); } catch (_) { data = null; }
+  if (!res.ok) {
+    const e = new Error((data && data.error) || ('HTTP ' + res.status + ' on ' + method + ' ' + path));
+    e.status = res.status;
+    throw e;
+  }
+  return data;
+}
+
+function uiAction(method, path, body, apply) {
+  if (DEMO_MODE) { apply && apply(); toast('Applied: ' + path); render(); return; }
+  return uiFetch(method, path, body).then((res) => {
+    S.log.unshift({ seq: ++S.seq, a: method + ' ' + path, s: 'OK', d: body ? JSON.stringify(body) : '' });
+    apply && apply(res);
+    toast('Applied: ' + path);
+    render();
+    return true;
+  }).catch((err) => {
+    S.log.unshift({ seq: ++S.seq, a: method + ' ' + path, s: 'ERR', d: err.message });
+    toast(err.message, true);
+    render();
+    return false;
+  });
+}
+
+function applyDisplayState(ds) {
+  if (!ds) return;
+  if (ds.current) {
+    S.hz = ds.current.refresh_hz;
+    S.displayRes = ds.current.width + 'x' + ds.current.height;
+    if (Array.isArray(ds.modes)) {
+      const hzSet = new Set();
+      for (const m of ds.modes) {
+        if (m.width === ds.current.width && m.height === ds.current.height) hzSet.add(m.refresh_hz);
+      }
+      const opts = Array.from(hzSet).sort((a, b) => a - b);
+      if (opts.length) S.hzOptions = opts;
+    }
+  }
+  if (typeof ds.dpi_percent === 'number') S.dpi = ds.dpi_percent;
+  if (Array.isArray(ds.dpi_options) && ds.dpi_options.length) S.dpiOptions = ds.dpi_options;
+}
+
+function applyPrivacyState(pr) {
+  if (!pr) return;
+  S.camAvail = !!pr.webcam_available;
+  S.micAvail = !!pr.mic_available;
+  if (typeof pr.webcam_enabled === 'boolean') S.cam = pr.webcam_enabled;
+  if (typeof pr.mic_enabled === 'boolean') S.mic = pr.mic_enabled;
 }
 
 // Lowercase the PascalCase Rust enum strings the service returns.
@@ -162,8 +233,11 @@ async function hydrateAll() {
     apiFetch('GET', '/api/profiles/custom'),
     apiFetch('GET', '/api/fancurves'),
     apiFetch('GET', '/api/log'),
+    apiFetch('GET', '/api/privacy'),
+    uiFetch('GET', '/api/ui/display'),
+    uiFetch('GET', '/api/ui/privacy'),
   ]);
-  const [settings, board, status, telemetry, state, gpu, mux, snaps, custom, curves, log] = results.map(r => r.status === 'fulfilled' ? r.value : null);
+  const [settings, board, status, telemetry, state, gpu, mux, snaps, custom, curves, log, svcPrivacy, uiDisplay, uiPrivacy] = results.map(r => r.status === 'fulfilled' ? r.value : null);
   const statusFailed = results[2].status === 'rejected';
   const telemetryFailed = results[3].status === 'rejected';
   sim.offline = statusFailed || telemetryFailed;
@@ -202,11 +276,19 @@ async function hydrateAll() {
   if (gpu) applyGpu(gpu);
   if (mux) {
     if (typeof mux.battery_percent === 'number') { S.bat = mux.battery_percent; sim.lowbat = S.bat < 10; }
+    if (typeof mux.dchu_supported === 'boolean') S.dchuMuxSupported = mux.dchu_supported;
     if (typeof mux.nvram_available === 'boolean') S.nvramAvail = mux.nvram_available;
+    if (typeof mux.nvram_compatible === 'boolean') S.nvramCompatible = mux.nvram_compatible;
     if (typeof mux.size === 'number') S.nvramSize = mux.size;
     if (typeof mux.expected_size === 'number') S.nvramExpected = mux.expected_size;
+    if (mux.detected_mode) S.detectedMux = norm(mux.detected_mode);
+    if (mux.pending_mode) S.pending = norm(mux.pending_mode);
     if (mux.mode) S.mux = norm(mux.mode);
+    else if (mux.detected_mode) S.mux = norm(mux.detected_mode);
   }
+  if (uiDisplay) applyDisplayState(uiDisplay);
+  if (uiPrivacy) applyPrivacyState(uiPrivacy);
+  else if (svcPrivacy) applyPrivacyState(svcPrivacy);
   if (Array.isArray(snaps)) S.snaps = snaps;
   if (Array.isArray(custom)) S.custom = custom;
   if (Array.isArray(curves)) { S.savedCurves = curves; if (!S.savedCurve && curves.length) S.savedCurve = curves[0]; }
@@ -355,9 +437,12 @@ function homeMono() {
  <div class="seg">${FANS.map((f) => `<button data-do="fan:${f}" aria-pressed="${S.fan === f}" ${dis()}>${FANTXT[f][0]}</button>`).join('')}</div></div>`;
 }
 function homeChroma() {
+  const maxHz = S.hzOptions.length ? S.hzOptions[S.hzOptions.length - 1] : 100;
+  const minHz = S.hzOptions.length ? S.hzOptions[0] : 60;
+  const nextHz = S.hz === maxHz ? minHz : maxHz;
   return `<div class="grid">${stat('CPU', 'i7-13620H', S.cpu, S.cd, S.cr, `<div class="kv"><span>Turbo / EPP</span><b>${S.turbo ? 'On' : 'Off'} / ${S.epp}</b></div>`)}${starCore()}${stat('GPU', 'RTX 4060', S.gpu, S.gd, S.gr, '')}</div>
  <div class="card"><div class="row between"><h2>Quick controls</h2><button data-do="view:2">Edit fan curve</button></div>${fanSeg()}
- <div class="quick" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))">${quick('turbo', 'CPU Turbo', S.turbo ? 'On' : 'Off', S.turbo)}${quick('view:5', 'GPU MUX', S.mux === 'dgpu' ? 'dGPU' : 'Hybrid', 0, false)}${quick('hz:' + (S.hz === 144 ? 60 : 144), 'Refresh rate', S.hz + ' Hz', S.hz === 144, false)}${quick('view:3', 'Keyboard light', S.bright + '%', S.bright, false)}${quick('tgl:fnlock', 'Fn Lock', S.fnlock ? 'On' : 'Off', S.fnlock)}${quick('tgl:winoff', 'Win key', S.winoff ? 'Disabled' : 'Enabled', !S.winoff)}</div></div>
+ <div class="quick" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))">${quick('turbo', 'CPU Turbo', S.turbo ? 'On' : 'Off', S.turbo)}${quick('view:5', 'GPU MUX', S.mux === 'dgpu' ? 'dGPU' : 'Hybrid', 0, false)}${quick('hz:' + nextHz, 'Refresh rate', S.hz + ' Hz', S.hz === maxHz, false)}${quick('view:3', 'Keyboard light', S.bright + '%', S.bright, false)}${quick('tgl:fnlock', 'Fn Lock', S.fnlock ? 'On' : 'Off', S.fnlock)}${quick('tgl:winoff', 'Win key', S.winoff ? 'Disabled' : 'Enabled', !S.winoff)}</div></div>
  <div class="grid">${history()}${battery()}</div>`;
 }
 
@@ -383,19 +468,21 @@ const PAGES = [
  <div class="card c3"><h2>Keys</h2>${tgl('fnlock', 'Fn Lock')}${tgl('winoff', 'Disable Win key')}${tgl('swap', 'Swap Win and Fn')}</div></div>`,
 
   () => `<div class="grid"><div class="card c6"><h2>FlexiCharger</h2>${tgl('chg', 'Batas pengisian', '')}${range('start', 'Mulai charge di bawah', 40, 90, '%')}${range('stop', 'Berhenti di', 70, 100, '%')}</div>
- <div class="card c6"><h2>Display</h2><span class="small mute">Refresh rate</span><div class="seg">${[60, 100, 144].map((h) => `<button data-do="hz:${h}" aria-pressed="${S.hz === h}">${h} Hz</button>`).join('')}</div><span class="small mute">Scaling</span><div class="seg">${[100, 125, 150].map((d) => `<button data-do="dpi:${d}" aria-pressed="${S.dpi === d}">${d}%</button>`).join('')}</div></div>
- <div class="card"><h2>Privacy</h2>${tgl('cam', 'Webcam', '', true)}${tgl('mic', 'Microphone', '', true)}</div></div>`,
+ <div class="card c6"><h2>Display${S.displayRes ? ' (' + esc(S.displayRes) + ')' : ''}</h2><span class="small mute">Refresh rate</span><div class="seg">${S.hzOptions.map((h) => `<button data-do="hz:${h}" aria-pressed="${S.hz === h}">${h} Hz</button>`).join('')}</div><span class="small mute">Scaling</span><div class="seg">${S.dpiOptions.map((d) => `<button data-do="dpi:${d}" aria-pressed="${S.dpi === d}">${d}%</button>`).join('')}</div>${!DEMO_MODE && !S.uiBridgeOnline ? '<div class="small mute">Buka lewat chromastar-ui.exe agar tombol Display aktif langsung.</div>' : ''}</div>
+ <div class="card"><h2>Privacy</h2>${tgl('cam', 'Webcam', 'Windows ConsentStore (kamera)', !DEMO_MODE && !S.camAvail && !S.uiBridgeOnline && sim.offline)}${tgl('mic', 'Microphone', 'Core Audio mute (input mic)', !DEMO_MODE && !S.micAvail && !S.uiBridgeOnline && sim.offline)}</div></div>`,
 
   () => {
     const bat = sim.lowbat ? 7 : S.bat;
     const d3 = !sim.offline && S.d3cold;
     const na = sim.offline || !S.gpuAvail || d3;
-    const nvramMismatch = S.nvramAvail && S.nvramSize != null && S.nvramSize !== S.nvramExpected;
-    const muxDisabled = locked() || bat < 10 || !S.nvramAvail || nvramMismatch;
+    const muxDisabled = locked() || bat < 10 || !S.dchuMuxSupported;
+    const nvramNote = S.nvramAvail && !S.nvramCompatible && S.nvramSize != null
+      ? `<span class="chip">Info NVRAM: Setup ${S.nvramSize} B (pakai DCHU 0x04 sub=0x16)</span>`
+      : (!S.nvramAvail ? '<span class="chip">Mode jalur: DCHU 0x04 sub=0x16</span>' : '');
     return `<div class="grid"><div class="card c5"><div class="row between"><h2>${esc(S.gpuName)}</h2><span class="chip ${na ? '' : 'ok'}">${sim.offline ? 'No data' : d3 ? 'D3cold (tidur)' : S.gpuAvail ? 'Active' : 'Unavailable'}</span></div>
  <table><tr><td>Temperature</td><td>${na ? '--' : S.gpu + ' \u00b0C'}</td></tr><tr><td>Utilization</td><td>${na || S.gpuUtil == null ? '--' : S.gpuUtil + '%'}</td></tr><tr><td>Power</td><td>${na || S.gpuPower == null ? '--' : S.gpuPower + ' W'}</td></tr></table></div>
  <div class="card c7"><h2>GPU MUX switch</h2><div class="gate" style="grid-template-columns:1fr 1fr">${[['mshybrid', 'MSHybrid', 'iGPU + dGPU, hemat daya'], ['dgpu', 'dGPU only', 'Latency rendah, boros daya']].map(([id, n, s]) => `<button data-do="mux:${id}" aria-pressed="${S.mux === id}" ${muxDisabled ? 'disabled' : ''}><i></i><b>${n}</b></button>`).join('')}</div>
- <div class="row"><span class="chip ${bat < 10 ? 'bad' : 'ok'}">Baterai ${bat}% ${bat < 10 ? '(butuh minimal 10%)' : ''}</span>${!S.nvramAvail ? '<span class="chip warn">NVRAM tidak tersedia (butuh service LocalSystem/elevated)</span>' : nvramMismatch ? `<span class="chip warn">NVRAM Setup ${S.nvramSize} B != ${S.nvramExpected} B (write diblokir demi keamanan)</span>` : ''}${S.pending ? `<span class="chip warn">Pending: ${S.pending}, aktif setelah reboot</span>` : ''}</div></div></div>`;
+ <div class="row"><span class="chip ok">Aktif: ${(S.detectedMux || S.mux) === 'dgpu' ? 'dGPU only' : 'MSHybrid'}</span><span class="chip ${bat < 10 ? 'bad' : 'ok'}">Baterai ${bat}% ${bat < 10 ? '(butuh minimal 10%)' : ''}</span>${nvramNote}${S.pending ? `<span class="chip warn">Pending: ${S.pending}, aktif setelah reboot</span>` : ''}</div></div></div>`;
   },
 
   () => `<div class="card"><h2>Snapshots</h2><div class="row"><input type="text" id="sname" placeholder="Nama snapshot" aria-label="Nama snapshot"><button class="pri" data-do="ssave" ${dis()}>Save snapshot</button></div><table>${S.snaps.map((n, i) => `<tr><td><b>${esc(n)}</b></td><td style="text-align:right"><button data-do="sapply:${i}" ${dis()}>Apply</button> <button data-do="sdel:${i}" ${dis()}>Delete</button></td></tr>`).join('')}</table></div>
@@ -561,6 +648,18 @@ async function run(cmd) {
       api('POST', '/api/fan/antidust', { enable: next }, () => { S.antidust = next; });
       return;
     }
+    if (v === 'cam') {
+      const next = !S.cam;
+      if (S.uiBridgeOnline) uiAction('POST', '/api/ui/privacy/webcam', { enabled: next }, () => { S.cam = next; });
+      else api('POST', '/api/privacy/webcam', { enabled: next }, () => { S.cam = next; });
+      return;
+    }
+    if (v === 'mic') {
+      const next = !S.mic;
+      if (S.uiBridgeOnline) uiAction('POST', '/api/ui/privacy/mic', { enabled: next }, () => { S.mic = next; });
+      else api('POST', '/api/privacy/mic', { enabled: next }, () => { S.mic = next; });
+      return;
+    }
     const next = { fn_lock: S.fnlock, win_key_disable: S.winoff, win_fn_swap: S.swap };
     if (v === 'fnlock') next.fn_lock = !S.fnlock;
     else if (v === 'winoff') next.win_key_disable = !S.winoff;
@@ -580,7 +679,7 @@ async function run(cmd) {
   }
   if (k === 'mux') {
     if (S.bat < 10) { toast('Baterai < 10%, tidak bisa ganti MUX', true); return; }
-    confirmDlg('Ganti MUX', 'Pindah ke ' + v + '? Perubahan aktif setelah reboot.', 'Ya', () => api('POST', '/api/mux/nvram', { mode: v }, () => { S.mux = v; S.pending = v; }));
+    confirmDlg('Ganti MUX', 'Pindah ke ' + (v === 'dgpu' ? 'dGPU only' : 'MSHybrid') + ' lewat DCHU (0x04 sub=0x16)? Perubahan aktif setelah reboot.', 'Ya', () => api('POST', '/api/mux', { mode: v }, () => { S.mux = v; S.pending = v; }));
     return;
   }
   if (k === 'csave') {
@@ -635,8 +734,8 @@ async function run(cmd) {
     apiFetch('GET', '/api/log').then((r) => { S.log = mapLog(r); render(); }).catch((e) => toast(e.message, true));
     return;
   }
-  if (k === 'hz') { if (window.chromastarDisplay) window.chromastarDisplay.setHz(+v); else toast('Display switch tersedia lewat chromastar-ui di Windows'); S.hz = +v; render(); return; }
-  if (k === 'dpi') { if (window.chromastarDisplay) window.chromastarDisplay.setDpi(+v); else toast('Display switch tersedia lewat chromastar-ui di Windows'); S.dpi = +v; render(); return; }
+  if (k === 'hz') { uiAction('POST', '/api/ui/display/mode', { refresh_hz: +v }, () => { S.hz = +v; }); return; }
+  if (k === 'dpi') { uiAction('POST', '/api/ui/display/dpi', { dpi_percent: +v }, () => { S.dpi = +v; }); return; }
 }
 
 document.addEventListener('click', (e) => {

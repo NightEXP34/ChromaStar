@@ -141,6 +141,7 @@ mod native {
     pub struct WinTrayHost {
         controller: TrayController,
         service: String,
+        ui_bridge_port: Option<u16>,
         edge: EdgeChild,
     }
 
@@ -149,12 +150,16 @@ mod native {
             Self {
                 controller: TrayController::new(),
                 service: service.to_string(),
+                ui_bridge_port: None,
                 edge: EdgeChild(None),
             }
         }
 
         fn app_url(&self) -> String {
-            format!("http://{}/", self.service)
+            match self.ui_bridge_port {
+                Some(port) => format!("http://{}/?ui=127.0.0.1:{}", self.service, port),
+                None => format!("http://{}/", self.service),
+            }
         }
 
         fn resolve_edge_exe() -> String {
@@ -304,6 +309,8 @@ mod native {
         }
 
         pub fn run(&mut self, start_minimized: bool) -> anyhow::Result<()> {
+            let mut bridge = crate::ui_bridge::start_ui_bridge(17421).ok();
+            self.ui_bridge_port = bridge.as_ref().map(|b| b.addr().port());
             unsafe {
                 let instance = GetModuleHandleW(std::ptr::null());
                 let class_name = wide("ChromaStarTrayWindow");
@@ -408,6 +415,9 @@ mod native {
                     }
                 }
                 KillTimer(hwnd, POLL_TIMER_ID);
+            }
+            if let Some(mut b) = bridge.take() {
+                b.stop();
             }
             Ok(())
         }

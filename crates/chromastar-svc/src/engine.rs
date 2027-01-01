@@ -12,9 +12,10 @@ use chromastar_hal::ec::{
 };
 use chromastar_hal::error::HalError;
 use chromastar_hal::fan_curve::{FanCurve, FanCurveController};
+use chromastar_hal::privacy::{self, PrivacyStatus};
 use chromastar_hal::sys_win::{
-    read_battery_percent, read_gpu_telemetry, read_uefi_setup_variable, set_cpu_turbo_boost_mode,
-    set_epp, write_uefi_setup_variable, GpuTelemetry,
+    detect_gpu_mux_mode, read_battery_percent, read_gpu_telemetry, read_uefi_setup_variable,
+    set_cpu_turbo_boost_mode, set_epp, write_uefi_setup_variable, GpuTelemetry,
 };
 use chromastar_hal::transport::AcpiBridgeTransport;
 
@@ -52,12 +53,23 @@ pub struct MuxStatus {
 #[derive(Serialize, Debug, Clone)]
 pub struct MuxNvramStatus {
     pub variable_name: String,
+    pub dchu_supported: bool,
     pub nvram_available: bool,
+    pub nvram_compatible: bool,
     pub size: u32,
     pub expected_size: u32,
     pub battery_percent: Option<u8>,
     pub current_mode: Option<u8>,
     pub mode: Option<String>,
+    pub detected_mode: Option<String>,
+    pub pending_mode: Option<String>,
+}
+
+fn mux_mode_str(m: MuxMode) -> String {
+    match m {
+        MuxMode::DgpuOnly => "dgpu".to_string(),
+        MuxMode::MsHybrid => "mshybrid".to_string(),
+    }
 }
 
 struct Inner<T: AcpiBridgeTransport> {
@@ -66,6 +78,7 @@ struct Inner<T: AcpiBridgeTransport> {
     state: PersistedState,
     curve_ctrl: FanCurveController,
     suspended: bool,
+    pending_mux: Option<MuxMode>,
     action_log: VecDeque<ActionLogEntry>,
     next_seq: u64,
     last_telemetry: Option<TelemetrySnapshot>,
@@ -89,6 +102,7 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
                 state,
                 curve_ctrl: FanCurveController::new(),
                 suspended: false,
+                pending_mux: None,
                 action_log: VecDeque::new(),
                 next_seq: 1,
                 last_telemetry: None,
@@ -536,7 +550,16 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
 
     pub fn set_mux_dchu(&self, mode: MuxMode) -> Result<(), HalError> {
         let mut inner = self.lock();
+        #[cfg(windows)]
+        {
+            let min_bat = inner.ec.profile().mux_nvram.min_battery_percent;
+            let bat = read_battery_percent()?;
+            if bat < min_bat {
+                return Err(HalError::BatteryTooLow(bat, min_bat));
+            }
+        }
         inner.ec.set_gpu_mux_dchu(mode)?;
+        inner.pending_mux = Some(mode);
         Self::log(&mut inner, "mux_dchu", true, format!("mode {:?}", mode));
         Ok(())
     }
@@ -691,11 +714,14 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
     pub fn mux_nvram_status(&self) -> MuxNvramStatus {
         let inner = self.lock();
         let spec = &inner.ec.profile().mux_nvram;
+        let dchu_supported = inner.ec.gate() == BoardGateStatus::Verified;
         let battery_percent = read_battery_percent().ok();
+        let detected_mode = detect_gpu_mux_mode().map(mux_mode_str);
+        let pending_mode = inner.pending_mux.map(mux_mode_str);
         match read_uefi_setup_variable(spec) {
             Ok(data) => {
                 let current_mode = data.get(spec.offset as usize).copied();
-                let mode = current_mode.and_then(|v| {
+                let nvram_mode = current_mode.and_then(|v| {
                     if v == spec.dgpu_value {
                         Some("dgpu".to_string())
                     } else if v == spec.mshybrid_value {
@@ -704,24 +730,34 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
                         None
                     }
                 });
+                let nvram_compatible = data.len() as u32 == spec.expected_size && nvram_mode.is_some();
+                let mode = nvram_mode.or_else(|| detected_mode.clone());
                 MuxNvramStatus {
                     variable_name: spec.variable_name.clone(),
+                    dchu_supported,
                     nvram_available: true,
+                    nvram_compatible,
                     size: data.len() as u32,
                     expected_size: spec.expected_size,
                     battery_percent,
                     current_mode,
                     mode,
+                    detected_mode,
+                    pending_mode,
                 }
             }
             Err(_) => MuxNvramStatus {
                 variable_name: spec.variable_name.clone(),
+                dchu_supported,
                 nvram_available: false,
+                nvram_compatible: false,
                 size: 0,
                 expected_size: spec.expected_size,
                 battery_percent,
                 current_mode: None,
-                mode: None,
+                mode: detected_mode.clone(),
+                detected_mode,
+                pending_mode,
             },
         }
     }
@@ -733,7 +769,26 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
         let battery = read_battery_percent()?;
         let patched = validate_and_patch_mux_nvram(&data, mode, battery, &spec)?;
         write_uefi_setup_variable(&spec, &patched, battery)?;
+        inner.pending_mux = Some(mode);
         Self::log(&mut inner, "mux_nvram", true, format!("mode {:?}", mode));
+        Ok(())
+    }
+
+    pub fn privacy_status(&self) -> PrivacyStatus {
+        privacy::read_privacy_status()
+    }
+
+    pub fn set_webcam_enabled(&self, enabled: bool) -> Result<(), HalError> {
+        let mut inner = self.lock();
+        privacy::set_webcam_enabled(enabled)?;
+        Self::log(&mut inner, "privacy_webcam", true, format!("enabled={}", enabled));
+        Ok(())
+    }
+
+    pub fn set_mic_enabled(&self, enabled: bool) -> Result<(), HalError> {
+        let mut inner = self.lock();
+        privacy::set_mic_enabled(enabled)?;
+        Self::log(&mut inner, "privacy_mic", true, format!("enabled={}", enabled));
         Ok(())
     }
 

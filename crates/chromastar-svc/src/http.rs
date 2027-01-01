@@ -438,7 +438,13 @@ fn route<T: AcpiBridgeTransport + 'static>(
                 _ => return ("400 Bad Request", err_json("mode must be dgpu|mshybrid")),
             };
             match engine.set_mux_dchu(mode) {
-                Ok(()) => ("200 OK", format!(r#"{{"ok":true,"mode":"{}"}}"#, name)),
+                Ok(()) => (
+                    "200 OK",
+                    format!(
+                        r#"{{"ok":true,"mode":"{}","pending":"{}","reboot_required":true}}"#,
+                        name, name
+                    ),
+                ),
                 Err(e) => ("500 Internal Server Error", err_json(&e.to_string())),
             }
         }
@@ -618,6 +624,25 @@ fn route<T: AcpiBridgeTransport + 'static>(
             }
         }
         ("GET", "/api/mux/status") => ("200 OK", json(&engine.mux_nvram_status())),
+        ("GET", "/api/privacy") => ("200 OK", json(&engine.privacy_status())),
+        ("POST", "/api/privacy/webcam") => {
+            let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
+                return ("400 Bad Request", err_json("enabled must be a bool"));
+            };
+            match engine.set_webcam_enabled(enabled) {
+                Ok(()) => ("200 OK", format!(r#"{{"ok":true,"enabled":{}}}"#, enabled)),
+                Err(e) => ("500 Internal Server Error", err_json(&e.to_string())),
+            }
+        }
+        ("POST", "/api/privacy/mic") => {
+            let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
+                return ("400 Bad Request", err_json("enabled must be a bool"));
+            };
+            match engine.set_mic_enabled(enabled) {
+                Ok(()) => ("200 OK", format!(r#"{{"ok":true,"enabled":{}}}"#, enabled)),
+                Err(e) => ("500 Internal Server Error", err_json(&e.to_string())),
+            }
+        }
         ("POST", "/api/mux/nvram") => {
             let name = body.get("mode").and_then(|v| v.as_str()).unwrap_or("");
             let mode = match name {
@@ -828,6 +853,15 @@ mod tests {
 
         let (status, body) = get(addr, "/api/gpu", true);
         assert!(status.starts_with("HTTP/1.1 200"), "{}", body);
+
+        let (status, body) = get(addr, "/api/mux/status", true);
+        assert!(status.starts_with("HTTP/1.1 200"), "{}", body);
+        assert!(body.contains(r#""dchu_supported":true"#), "{}", body);
+
+        let (status, body) = get(addr, "/api/privacy", true);
+        assert!(status.starts_with("HTTP/1.1 200"), "{}", body);
+        assert!(body.contains(r#""webcam_available""#), "{}", body);
+        assert!(body.contains(r#""mic_available""#), "{}", body);
 
         let (status, body) = get(addr, "/api/settings", true);
         assert!(status.starts_with("HTTP/1.1 200"), "{}", body);

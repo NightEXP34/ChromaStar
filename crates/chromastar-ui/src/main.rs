@@ -15,6 +15,9 @@ struct Cli {
     list_displays: bool,
 
     #[arg(long)]
+    privacy_status: bool,
+
+    #[arg(long)]
     smoke_test: bool,
 }
 
@@ -24,6 +27,12 @@ fn main() -> anyhow::Result<()> {
     if cli.list_displays {
         let state = display::list_display_state()?;
         println!("{}", serde_json::to_string_pretty(&state)?);
+        return Ok(());
+    }
+
+    if cli.privacy_status {
+        let status = chromastar_hal::privacy::read_privacy_status();
+        println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(());
     }
 
@@ -58,6 +67,7 @@ mod tests {
         assert_eq!(cli.service, "127.0.0.1:17420");
         assert!(!cli.start_minimized);
         assert!(!cli.list_displays);
+        assert!(!cli.privacy_status);
         assert!(!cli.smoke_test);
     }
 

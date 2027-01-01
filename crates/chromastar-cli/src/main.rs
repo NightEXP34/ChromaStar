@@ -68,10 +68,39 @@ enum Command {
         #[arg(long, default_value_t = false)]
         win_fn_swap: bool,
     },
-    /// Keyboard RGB brightness or effect (0x67).
+    /// Configure keyboard backlight sleep timer in seconds (0 = never).
+    KeyboardSleep { seconds: u8 },
+    /// Keyboard RGB brightness, color, or effect (0x67).
     Rgb {
         #[command(subcommand)]
         action: RgbAction,
+    },
+    /// GPU MUX switch status or mode (DCHU 0x04 sub 0x16; reboot required).
+    Mux {
+        #[command(subcommand)]
+        action: MuxAction,
+    },
+    /// Webcam and microphone privacy controls.
+    Privacy {
+        #[command(subcommand)]
+        action: PrivacyAction,
+    },
+    /// Enable or disable fan anti-dust mode (0x79 sub 0x29).
+    Antidust {
+        #[arg(action = clap::ArgAction::Set)]
+        enable: bool,
+    },
+    /// Set Windows CPU Turbo Boost Mode (powrprof.dll).
+    Turbo {
+        mode: u32,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        ac: bool,
+    },
+    /// Set Windows Energy Performance Preference 0..100 (powrprof.dll).
+    Epp {
+        percent: u32,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        ac: bool,
     },
     /// Query service health (GET /health).
     Health,
@@ -134,7 +163,28 @@ enum FanAction {
 #[derive(Subcommand)]
 enum RgbAction {
     Brightness { value: u8 },
+    Color { r: u8, g: u8, b: u8 },
     Effect { effect: RgbEffectArg },
+}
+
+#[derive(Subcommand)]
+enum MuxAction {
+    Status,
+    Dgpu,
+    Mshybrid,
+}
+
+#[derive(Subcommand)]
+enum PrivacyAction {
+    Status,
+    Webcam {
+        #[arg(action = clap::ArgAction::Set)]
+        enable: bool,
+    },
+    Mic {
+        #[arg(action = clap::ArgAction::Set)]
+        enable: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -302,9 +352,22 @@ fn run_service(cli: &Cli) -> Result<()> {
             )?;
             println!("{}", body);
         }
+        Command::KeyboardSleep { seconds } => {
+            let body = client.post_json(
+                "/api/keyboard/sleep",
+                &serde_json::json!({ "seconds": seconds }),
+            )?;
+            println!("{}", body);
+        }
         Command::Rgb { action } => {
-            let value = match action {
-                RgbAction::Brightness { value } => serde_json::json!({ "brightness": value }),
+            let body = match action {
+                RgbAction::Brightness { value } => {
+                    client.post_json("/api/rgb", &serde_json::json!({ "brightness": value }))?
+                }
+                RgbAction::Color { r, g, b } => client.post_json(
+                    "/api/rgb/color",
+                    &serde_json::json!({ "r": r, "g": g, "b": b }),
+                )?,
                 RgbAction::Effect { effect } => {
                     let name = match effect {
                         RgbEffectArg::Random => "random",
@@ -315,10 +378,54 @@ fn run_service(cli: &Cli) -> Result<()> {
                         RgbEffectArg::Cycle => "cycle",
                         RgbEffectArg::Breath => "breath",
                     };
-                    serde_json::json!({ "effect": name })
+                    client.post_json("/api/rgb", &serde_json::json!({ "effect": name }))?
                 }
             };
-            let body = client.post_json("/api/rgb", &value)?;
+            println!("{}", body);
+        }
+        Command::Mux { action } => {
+            let body = match action {
+                MuxAction::Status => client.get("/api/mux/status")?,
+                MuxAction::Dgpu => {
+                    client.post_json("/api/mux", &serde_json::json!({ "mode": "dgpu" }))?
+                }
+                MuxAction::Mshybrid => {
+                    client.post_json("/api/mux", &serde_json::json!({ "mode": "mshybrid" }))?
+                }
+            };
+            println!("{}", body);
+        }
+        Command::Privacy { action } => {
+            let body = match action {
+                PrivacyAction::Status => client.get("/api/privacy")?,
+                PrivacyAction::Webcam { enable } => client.post_json(
+                    "/api/privacy/webcam",
+                    &serde_json::json!({ "enabled": enable }),
+                )?,
+                PrivacyAction::Mic { enable } => client.post_json(
+                    "/api/privacy/mic",
+                    &serde_json::json!({ "enabled": enable }),
+                )?,
+            };
+            println!("{}", body);
+        }
+        Command::Antidust { enable } => {
+            let body =
+                client.post_json("/api/fan/antidust", &serde_json::json!({ "enable": enable }))?;
+            println!("{}", body);
+        }
+        Command::Turbo { mode, ac } => {
+            let body = client.post_json(
+                "/api/power/turbo",
+                &serde_json::json!({ "ac": ac, "mode": mode }),
+            )?;
+            println!("{}", body);
+        }
+        Command::Epp { percent, ac } => {
+            let body = client.post_json(
+                "/api/power/epp",
+                &serde_json::json!({ "ac": ac, "percent": percent }),
+            )?;
             println!("{}", body);
         }
         Command::BoardInfo => {
@@ -420,10 +527,68 @@ fn run() -> Result<()> {
                 fn_lock, win_disable, win_fn_swap
             );
         }
+        Command::KeyboardSleep { seconds } => {
+            ec.set_kb_sleep_timer(seconds)?;
+            println!("keyboard sleep timer {}s", seconds);
+        }
         Command::Rgb { action } => match action {
             RgbAction::Brightness { value } => ec.set_rgb_brightness(value)?,
+            RgbAction::Color { r, g, b } => ec.set_rgb_color(r, g, b)?,
             RgbAction::Effect { effect } => ec.set_rgb_effect(effect.into())?,
         },
+        Command::Mux { action } => match action {
+            MuxAction::Status => {
+                #[cfg(windows)]
+                let detected = chromastar_hal::sys_win::detect_gpu_mux_mode()
+                    .map(|m| format!("{:?}", m))
+                    .unwrap_or_else(|| "Unknown".into());
+                #[cfg(not(windows))]
+                let detected = "Unknown".to_string();
+                println!("detected_mux: {}", detected);
+            }
+            MuxAction::Dgpu => {
+                ec.set_gpu_mux_dchu(chromastar_hal::ec::MuxMode::DgpuOnly)?;
+                println!("MUX set to DgpuOnly via DCHU (reboot required)");
+            }
+            MuxAction::Mshybrid => {
+                ec.set_gpu_mux_dchu(chromastar_hal::ec::MuxMode::MsHybrid)?;
+                println!("MUX set to MsHybrid via DCHU (reboot required)");
+            }
+        },
+        Command::Privacy { action } => match action {
+            PrivacyAction::Status => {
+                let s = chromastar_hal::privacy::read_privacy_status();
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            }
+            PrivacyAction::Webcam { enable } => {
+                chromastar_hal::privacy::set_webcam_enabled(enable)?;
+                println!("webcam enabled={}", enable);
+            }
+            PrivacyAction::Mic { enable } => {
+                chromastar_hal::privacy::set_mic_enabled(enable)?;
+                println!("mic enabled={}", enable);
+            }
+        },
+        Command::Antidust { enable } => {
+            ec.set_anti_dust(enable)?;
+            println!("anti-dust enable={}", enable);
+        }
+        Command::Turbo { mode, ac } => {
+            #[cfg(windows)]
+            chromastar_hal::sys_win::set_cpu_turbo_boost_mode(ac, mode)?;
+            #[cfg(not(windows))]
+            bail!("turbo boost requires Windows (ac={} mode={})", ac, mode);
+            #[cfg(windows)]
+            println!("turbo boost ac={} mode={}", ac, mode);
+        }
+        Command::Epp { percent, ac } => {
+            #[cfg(windows)]
+            chromastar_hal::sys_win::set_epp(ac, percent)?;
+            #[cfg(not(windows))]
+            bail!("EPP requires Windows (ac={} percent={})", ac, percent);
+            #[cfg(windows)]
+            println!("EPP ac={} percent={}", ac, percent);
+        }
     }
     Ok(())
 }
