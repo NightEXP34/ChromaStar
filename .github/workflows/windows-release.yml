@@ -29,11 +29,11 @@ jobs:
         run: |
           $stage = "stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/chromastar-svc.exe, target/release/chromastar-ui.exe, target/release/chromastar-cli.exe $stage
-          Copy-Item boards, web, installer, $stage -Recurse
+          Copy-Item -Path target/release/chromastar-svc.exe, target/release/chromastar-ui.exe, target/release/chromastar-cli.exe -Destination $stage
+          Copy-Item -Path boards, web, installer -Destination $stage -Recurse
           New-Item -ItemType Directory -Force -Path "$stage/scripts" | Out-Null
-          Copy-Item scripts/windows-system-checker.ps1, scripts/windows-hw-verifier.ps1 "$stage/scripts"
-          Copy-Item verify-evol-p15.bat $stage
+          Copy-Item -Path scripts/windows-system-checker.ps1, scripts/windows-hw-verifier.ps1 -Destination "$stage/scripts"
+          Copy-Item -Path verify-evol-p15.bat -Destination $stage
           Get-ChildItem $stage -Recurse -File | ForEach-Object {
             "{0,10} bytes  {1}" -f $_.Length, $_.FullName
           }
