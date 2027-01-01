@@ -54,7 +54,14 @@ if (-not $KeepOemService) {
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 foreach ($exe in 'chromastar-svc.exe', 'chromastar-ui.exe', 'chromastar-cli.exe') {
-    Copy-Item (Join-Path $SrcDir $exe) $InstallDir -Force
+    $src = Join-Path $SrcDir $exe
+    if (-not (Test-Path $src)) {
+        $src = Join-Path $SrcDir (Join-Path 'target\release' $exe)
+    }
+    if (-not (Test-Path $src)) {
+        throw "Missing binary $exe (checked $SrcDir and $SrcDir\target\release). Build with 'cargo build --release --workspace' or extract a release bundle first."
+    }
+    Copy-Item $src $InstallDir -Force
 }
 Copy-Item (Join-Path $SrcDir 'boards') $InstallDir -Recurse -Force
 Copy-Item (Join-Path $SrcDir 'web') $InstallDir -Recurse -Force

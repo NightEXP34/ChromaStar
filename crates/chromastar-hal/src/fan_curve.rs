@@ -96,10 +96,15 @@ pub fn interpolate_duty(points: &[FanCurvePoint], temp_c: u8, quirks: &FanQuirks
     for w in points.windows(2) {
         let (lo, hi) = (&w[0], &w[1]);
         if temp_c >= lo.temp_c && temp_c <= hi.temp_c {
-            let span = (hi.temp_c - lo.temp_c) as u32;
-            let frac = (temp_c - lo.temp_c) as u32;
-            let duty = lo.duty_percent as u32 + ((hi.duty_percent - lo.duty_percent) as u32 * frac) / span;
-            return clamp_curve_duty(duty as u8, quirks);
+            let span = (hi.temp_c - lo.temp_c) as i32;
+            if span == 0 {
+                return clamp_curve_duty(hi.duty_percent, quirks);
+            }
+            let frac = (temp_c - lo.temp_c) as i32;
+            let lo_d = lo.duty_percent as i32;
+            let hi_d = hi.duty_percent as i32;
+            let duty = lo_d + ((hi_d - lo_d) * frac) / span;
+            return clamp_curve_duty(duty.clamp(0, 100) as u8, quirks);
         }
     }
     quirks.min_duty_percent
@@ -203,6 +208,16 @@ mod tests {
         // midpoint 52.5 -> 32.5 -> 32 (integer division)
         assert_eq!(interpolate_duty(&pts, 52, &q), 32);
         assert_eq!(interpolate_duty(&pts, 53, &q), 33);
+    }
+
+    #[test]
+    fn interpolation_decreasing_segment_no_underflow() {
+        let q = quirks();
+        let pts = vec![
+            FanCurvePoint { temp_c: 40, duty_percent: 80 },
+            FanCurvePoint { temp_c: 60, duty_percent: 40 },
+        ];
+        assert_eq!(interpolate_duty(&pts, 50, &q), 60);
     }
 
     #[test]

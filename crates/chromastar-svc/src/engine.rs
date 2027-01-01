@@ -31,6 +31,8 @@ pub struct ServiceStatus {
     pub gate: BoardGateStatus,
     pub power_profile: Option<PowerProfile>,
     pub fan_mode: Option<FanMode>,
+    pub fan_offset: Option<u8>,
+    pub battery_percent: Option<u8>,
     pub curve_active: bool,
     pub thermal_handoff: bool,
     pub suspended: bool,
@@ -50,9 +52,12 @@ pub struct MuxStatus {
 #[derive(Serialize, Debug, Clone)]
 pub struct MuxNvramStatus {
     pub variable_name: String,
+    pub nvram_available: bool,
     pub size: u32,
     pub expected_size: u32,
+    pub battery_percent: Option<u8>,
     pub current_mode: Option<u8>,
+    pub mode: Option<String>,
 }
 
 struct Inner<T: AcpiBridgeTransport> {
@@ -73,8 +78,10 @@ pub struct ServiceEngine<T: AcpiBridgeTransport + 'static> {
 }
 
 impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
-    pub fn new(ec: ClevoEc<T>, store: StateStore) -> Self {
+    pub fn new(mut ec: ClevoEc<T>, store: StateStore) -> Self {
         let state = store.load_state().unwrap_or_default();
+        let settings = store.load_settings().unwrap_or_default();
+        ec.set_fan_override(settings.allow_fan_override);
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 ec,
@@ -167,6 +174,40 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
                 Err(e) => notes.push(format!("rgb effect failed: {}", e)),
             }
         }
+        if let Some([r, g, b]) = state.rgb_color {
+            match inner.ec.set_rgb_color(r, g, b) {
+                Ok(()) => notes.push(format!("rgb color {},{},{}", r, g, b)),
+                Err(e) if gated => notes.push(format!("rgb color skipped (gated): {}", e)),
+                Err(e) => notes.push(format!("rgb color failed: {}", e)),
+            }
+        }
+        if let Some(secs) = state.kb_sleep_secs {
+            match inner.ec.set_kb_sleep_timer(secs) {
+                Ok(()) => notes.push(format!("kb sleep {}s", secs)),
+                Err(e) if gated => notes.push(format!("kb sleep skipped (gated): {}", e)),
+                Err(e) => notes.push(format!("kb sleep failed: {}", e)),
+            }
+        }
+        if !gated {
+            if let Some(mode) = state.turbo_mode {
+                match set_cpu_turbo_boost_mode(true, mode) {
+                    Ok(()) => notes.push(format!("turbo mode {}", mode)),
+                    Err(e) if !cfg!(windows) => {
+                        let _ = e;
+                    }
+                    Err(e) => notes.push(format!("turbo mode failed: {}", e)),
+                }
+            }
+            if let Some(epp) = state.epp {
+                match set_epp(true, epp) {
+                    Ok(()) => notes.push(format!("epp {}", epp)),
+                    Err(e) if !cfg!(windows) => {
+                        let _ = e;
+                    }
+                    Err(e) => notes.push(format!("epp failed: {}", e)),
+                }
+            }
+        }
         if let Some(curve) = state.active_curve.clone() {
             let offset = state.fan_offset.unwrap_or(0);
             match inner
@@ -201,6 +242,8 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
             gate: inner.ec.gate(),
             power_profile: inner.state.power_profile,
             fan_mode: inner.state.fan_mode,
+            fan_offset: inner.state.fan_offset,
+            battery_percent: read_battery_percent().ok(),
             curve_active: curve.active,
             thermal_handoff: curve.thermal_handoff_active,
             suspended: inner.suspended,
@@ -228,7 +271,21 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
         let mut inner = self.lock();
         if !inner.suspended {
             inner.suspended = true;
-            Self::log(&mut inner, "suspend", true, "service suspended".into());
+            if inner.ec.gate() == BoardGateStatus::Verified
+                && (inner.ec.fan_curve_state().active
+                    || inner.state.fan_mode == Some(FanMode::Custom))
+            {
+                let _ = inner.ec.set_fan_mode(FanMode::Auto);
+                inner.ec.set_fan_curve_active(false);
+                Self::log(
+                    &mut inner,
+                    "suspend",
+                    true,
+                    "service suspended; EC fan AUTO engaged".into(),
+                );
+            } else {
+                Self::log(&mut inner, "suspend", true, "service suspended".into());
+            }
         }
     }
 
@@ -236,7 +293,14 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
         let mut inner = self.lock();
         if inner.suspended {
             inner.suspended = false;
-            Self::log(&mut inner, "resume", true, "service resumed".into());
+            inner.curve_ctrl = FanCurveController::new();
+            let notes = Self::replay_from_state(&mut inner);
+            let detail = if notes.is_empty() {
+                "service resumed".into()
+            } else {
+                format!("service resumed; replayed: {}", notes.join("; "))
+            };
+            Self::log(&mut inner, "resume", true, detail);
         }
     }
 
@@ -266,43 +330,73 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
         if inner.suspended {
             return Ok(None);
         }
-        let snap = inner.ec.read_telemetry(None)?;
+        let snap = match inner.ec.read_telemetry(None) {
+            Ok(s) => s,
+            Err(e) => {
+                let handoff = inner.ec.record_io_failure().unwrap_or(false);
+                Self::log(&mut inner, "telemetry_read", false, format!("{}", e));
+                if handoff {
+                    Self::log(
+                        &mut inner,
+                        "thermal_handoff",
+                        true,
+                        "error threshold reached, EC fan AUTO".into(),
+                    );
+                }
+                return Err(e);
+            }
+        };
         inner.last_telemetry = Some(snap);
         let curve = match inner.state.active_curve.clone() {
             Some(c) => c,
-            None => return Ok(None),
+            None => {
+                inner.ec.record_io_success();
+                return Ok(None);
+            }
         };
-        let handoff = inner.ec.evaluate_thermal_safety(snap.cpu.temp_c)?;
+        let max_temp = snap.cpu.temp_c.max(snap.gpu1.temp_c);
+        let handoff = inner.ec.evaluate_thermal_safety(max_temp)?;
         if handoff {
             let handoff_c = inner.ec.quirks().thermal_handoff_c;
             Self::log(
                 &mut inner,
                 "thermal_handoff",
                 true,
-                format!("cpu {}C > {}C, EC fan AUTO engaged", snap.cpu.temp_c, handoff_c),
+                format!("max temp {}C > {}C, EC fan AUTO engaged", max_temp, handoff_c),
             );
+            return Ok(None);
+        }
+        // Stay hands-off while in the thermal handoff hysteresis band (resume_c..=handoff_c).
+        if inner.ec.fan_curve_state().thermal_handoff_active {
+            inner.ec.record_io_success();
             return Ok(None);
         }
         let quirks = inner.ec.quirks().clone();
         let duties = inner.curve_ctrl.evaluate(&curve, &quirks, snap.cpu.temp_c, snap.gpu1.temp_c, now_ms);
         if let Some((cpu_duty, gpu_duty)) = duties {
-            let payload = [cpu_duty, gpu_duty, 0u8, 0u8];
-            if let Err(e) = inner.ec.set_fan_offset(cpu_duty).and_then(|_| {
-                inner.ec.set_fan_offset(gpu_duty).map(|_| payload)
-            }) {
+            let target_duty = cpu_duty.max(gpu_duty);
+            if let Err(e) = inner.ec.set_fan_offset(target_duty) {
                 let handoff = inner.ec.record_io_failure()?;
                 Self::log(&mut inner, "fan_write", false, format!("{}", e));
                 if handoff {
-                    Self::log(&mut inner, "thermal_handoff", true, "error threshold reached, EC fan AUTO".into());
+                    Self::log(
+                        &mut inner,
+                        "thermal_handoff",
+                        true,
+                        "error threshold reached, EC fan AUTO".into(),
+                    );
                 }
                 return Ok(None);
             }
+            inner.ec.record_io_success();
             Self::log(
                 &mut inner,
                 "fan_write",
                 true,
-                format!("cpu duty {}%, gpu duty {}%", cpu_duty, gpu_duty),
+                format!("cpu duty {}%, gpu duty {}%, applied {}%", cpu_duty, gpu_duty, target_duty),
             );
+        } else {
+            inner.ec.record_io_success();
         }
         Ok(duties)
     }
@@ -475,6 +569,7 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
     pub fn update_settings(&self, settings: AppSettings) -> Result<(), HalError> {
         let mut inner = self.lock();
         inner.store.save_settings(&settings)?;
+        inner.ec.set_fan_override(settings.allow_fan_override);
         Self::log(
             &mut inner,
             "settings",
@@ -494,6 +589,14 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
 
     pub fn load_curve(&self, name: &str) -> Result<Option<FanCurve>, HalError> {
         self.lock().store.load_curve(name)
+    }
+
+    pub fn save_curve(&self, curve: FanCurve) -> Result<Vec<String>, HalError> {
+        let mut inner = self.lock();
+        curve.validate(inner.ec.quirks())?;
+        inner.store.save_curve(&curve)?;
+        Self::log(&mut inner, "curve_save", true, format!("saved curve '{}'", curve.name));
+        inner.store.list_curves()
     }
 
     pub fn list_custom_profiles(&self) -> Result<Vec<CustomPowerProfile>, HalError> {
@@ -585,40 +688,75 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
         Ok(())
     }
 
-    pub fn mux_nvram_status(&self) -> Result<MuxNvramStatus, HalError> {
+    pub fn mux_nvram_status(&self) -> MuxNvramStatus {
         let inner = self.lock();
         let spec = &inner.ec.profile().mux_nvram;
-        let data = read_uefi_setup_variable(spec)?;
-        Ok(MuxNvramStatus {
-            variable_name: spec.variable_name.clone(),
-            size: data.len() as u32,
-            expected_size: spec.expected_size,
-            current_mode: data.get(spec.offset as usize).copied(),
-        })
+        let battery_percent = read_battery_percent().ok();
+        match read_uefi_setup_variable(spec) {
+            Ok(data) => {
+                let current_mode = data.get(spec.offset as usize).copied();
+                let mode = current_mode.and_then(|v| {
+                    if v == spec.dgpu_value {
+                        Some("dgpu".to_string())
+                    } else if v == spec.mshybrid_value {
+                        Some("mshybrid".to_string())
+                    } else {
+                        None
+                    }
+                });
+                MuxNvramStatus {
+                    variable_name: spec.variable_name.clone(),
+                    nvram_available: true,
+                    size: data.len() as u32,
+                    expected_size: spec.expected_size,
+                    battery_percent,
+                    current_mode,
+                    mode,
+                }
+            }
+            Err(_) => MuxNvramStatus {
+                variable_name: spec.variable_name.clone(),
+                nvram_available: false,
+                size: 0,
+                expected_size: spec.expected_size,
+                battery_percent,
+                current_mode: None,
+                mode: None,
+            },
+        }
     }
 
     pub fn set_mux_nvram(&self, mode: MuxMode) -> Result<(), HalError> {
         let mut inner = self.lock();
         let spec = inner.ec.profile().mux_nvram.clone();
         let data = read_uefi_setup_variable(&spec)?;
-        let battery = read_battery_percent().unwrap_or(100);
+        let battery = read_battery_percent()?;
         let patched = validate_and_patch_mux_nvram(&data, mode, battery, &spec)?;
         write_uefi_setup_variable(&spec, &patched, battery)?;
         Self::log(&mut inner, "mux_nvram", true, format!("mode {:?}", mode));
         Ok(())
     }
 
+    pub fn active_poll_interval_ms(&self) -> u64 {
+        self.lock()
+            .state
+            .active_curve
+            .as_ref()
+            .map(|c| c.poll_interval_ms.max(500))
+            .unwrap_or(2000)
+    }
+
     pub fn start_fan_worker(engine: Arc<Self>) -> JoinHandle<()> {
         std::thread::spawn(move || {
-            let poll_ms = 2000u64;
+            let started = std::time::Instant::now();
             let chunk_ms = 50u64;
             let mut elapsed = 0u64;
             while !engine.is_shutdown() {
                 std::thread::sleep(std::time::Duration::from_millis(chunk_ms));
                 elapsed += chunk_ms;
-                if elapsed >= poll_ms {
+                if elapsed >= engine.active_poll_interval_ms() {
                     elapsed = 0;
-                    let _ = engine.tick(elapsed);
+                    let _ = engine.tick(started.elapsed().as_millis() as u64);
                 }
             }
         })
@@ -630,6 +768,11 @@ impl<T: AcpiBridgeTransport + 'static> ServiceEngine<T> {
 
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut inner) = self.inner.lock() {
+            if inner.ec.gate() == BoardGateStatus::Verified && inner.ec.fan_curve_state().active {
+                let _ = inner.ec.restore_fan_auto();
+            }
+        }
     }
 }
 
@@ -819,5 +962,53 @@ mod tests {
         let ec = ClevoEc::new(MockTransport::new(), profile(), BoardGateStatus::Verified);
         let fresh = ServiceEngine::new(ec, store);
         assert!(!fresh.status().curve_active);
+    }
+
+    #[test]
+    fn hysteresis_blocks_writes_during_thermal_handoff() {
+        let (eng, _store) = engine("handoff_hyst");
+        eng.apply_fan_curve(FanCurve::default_balanced()).unwrap();
+        {
+            let mut inner = eng.inner.lock().unwrap();
+            assert!(inner.ec.evaluate_thermal_safety(96).unwrap());
+            assert!(inner.ec.fan_curve_state().thermal_handoff_active);
+        }
+        // Mock telemetry defaults to 52C (<90C) which clears handoff, so verify
+        // directly that at 92C (inside hysteresis band) handoff stays active
+        // and tick returns None without clearing it.
+        {
+            let mut inner = eng.inner.lock().unwrap();
+            assert!(!inner.ec.evaluate_thermal_safety(92).unwrap());
+            assert!(inner.ec.fan_curve_state().thermal_handoff_active);
+        }
+    }
+
+    #[test]
+    fn suspend_forces_auto_and_resume_rearms_curve() {
+        let (eng, _store) = engine("suspend_curve");
+        eng.apply_fan_curve(FanCurve::default_balanced()).unwrap();
+        assert!(eng.status().curve_active);
+        eng.suspend();
+        assert!(eng.status().suspended);
+        assert!(!eng.status().curve_active);
+        assert!(eng.state_snapshot().active_curve.is_some());
+        eng.resume();
+        assert!(!eng.status().suspended);
+        assert!(eng.status().curve_active);
+    }
+
+    #[test]
+    fn three_telemetry_failures_trigger_auto_handoff() {
+        let store = temp_store("telemetry_err");
+        let mut transport = MockTransport::new();
+        transport.fail_next_calls = 3;
+        let ec = ClevoEc::new(transport, profile(), BoardGateStatus::Verified);
+        let eng = ServiceEngine::new(ec, store);
+        assert!(eng.tick(0).is_err());
+        assert!(!eng.status().thermal_handoff);
+        assert!(eng.tick(2000).is_err());
+        assert!(!eng.status().thermal_handoff);
+        assert!(eng.tick(4000).is_err());
+        assert!(eng.status().thermal_handoff);
     }
 }

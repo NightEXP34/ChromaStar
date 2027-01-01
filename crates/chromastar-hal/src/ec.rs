@@ -285,6 +285,18 @@ impl<T: AcpiBridgeTransport> ClevoEc<T> {
         self.fan_curve_active = active;
     }
 
+    pub fn set_fan_override(&mut self, allow: bool) {
+        self.fan_override = allow;
+    }
+
+    pub fn fan_override(&self) -> bool {
+        self.fan_override
+    }
+
+    pub fn record_io_success(&mut self) {
+        self.consecutive_errors = 0;
+    }
+
     fn send_set_wmi(&mut self, command: u32, sub: u8, val: u8) -> Result<(), HalError> {
         let payload = [val, 0u8, 0u8, sub];
         self.transport.dsm_call(command, &payload)?;

@@ -34,9 +34,11 @@ const S = {
   rgb: '#3b82f6', bright: 80, effect: 'breath', sleep: 180, fnlock: false, winoff: false, swap: false,
   chg: true, start: 60, stop: 80, hz: 144, dpi: 125, mux: 'mshybrid', pending: null,
   bat: 74, antidust: false,
+  gpuName: 'RTX 4060', gpuAvail: false, gpuUtil: null, gpuPower: null, d3cold: false,
+  nvramAvail: true, nvramSize: null, nvramExpected: 1204,
   custom: [{ name: 'Kuliah', ec_profile: 'powersave', turbo_mode: 0, epp: 80, fan_mode: 'auto' }],
   snaps: ['Default', 'Gaming malam'],
-  savedCurves: [],
+  savedCurves: [], savedCurve: '',
   log: [], seq: 0,
 };
 for (let i = 0; i < 60; i++) S.hist.push([58 + Math.sin(i / 6) * 6, 49 + Math.sin(i / 9) * 4]);
@@ -104,6 +106,49 @@ function toRustEcProfile(id) {
   return { silent: 'Silent', powersave: 'PowerSaving', balanced: 'Balanced', performance: 'Performance' }[id] || 'Balanced';
 }
 
+function toRustFanMode(id) {
+  return { auto: 'Auto', max: 'Max', silent: 'Silent', maxq: 'MaxQ', custom: 'Custom' }[id] || 'Auto';
+}
+
+function rgbToHex(rgb) {
+  if (!Array.isArray(rgb) || rgb.length < 3) return S.rgb;
+  return '#' + rgb.slice(0, 3).map((v) => Math.max(0, Math.min(255, v | 0)).toString(16).padStart(2, '0')).join('');
+}
+
+function hexToRgb(hex) {
+  const n = parseInt(String(hex).replace('#', ''), 16);
+  if (Number.isNaN(n)) return { r: 255, g: 255, b: 255 };
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+
+function mapLog(arr) {
+  if (!Array.isArray(arr)) return [];
+  return arr.map((l, i) => ({
+    seq: l.seq != null ? l.seq : arr.length - i,
+    a: l.action || l.request || l.a || '',
+    s: l.ok === false || l.s === 'ERR' ? 'ERR' : 'OK',
+    d: l.detail != null ? l.detail : (l.d || ''),
+  }));
+}
+
+function signedOffset(raw) {
+  return raw > 127 ? raw - 256 : raw;
+}
+
+function unsignedOffset(val) {
+  const n = Math.max(-128, Math.min(127, Math.round(+val || 0)));
+  return n < 0 ? 256 + n : n;
+}
+
+function applySavedCurve(c) {
+  if (!c) return;
+  if (Array.isArray(c.cpu_points) && c.cpu_points.length >= 2) S.curve.cpu = c.cpu_points.map((p) => [p.temp_c, p.duty_percent]);
+  if (Array.isArray(c.gpu_points) && c.gpu_points.length >= 2) S.curve.gpu = c.gpu_points.map((p) => [p.temp_c, p.duty_percent]);
+  if (typeof c.hysteresis_c === 'number') S.hys = c.hysteresis_c;
+  if (typeof c.poll_interval_ms === 'number') S.poll = Math.max(1, Math.round(c.poll_interval_ms / 1000));
+  if (c.name) S.curveName = c.name;
+}
+
 async function hydrateAll() {
   const results = await Promise.allSettled([
     apiFetch('GET', '/api/settings'),
@@ -133,24 +178,39 @@ async function hydrateAll() {
     sim.gated = status.gate !== 'Verified';
     sim.unknown = !status.power_profile;
     sim.handoff = !!status.thermal_handoff;
-    if (typeof status.offset === 'number') S.offset = status.offset > 127 ? status.offset - 256 : status.offset;
+    S.curveOn = !!status.curve_active;
+    if (typeof status.fan_offset === 'number') S.offset = signedOffset(status.fan_offset);
+    if (typeof status.battery_percent === 'number') { S.bat = status.battery_percent; sim.lowbat = S.bat < 10; }
   }
   if (telemetry) applyTelemetry(telemetry);
   if (state) {
-    if (typeof state.battery_percent === 'number') S.bat = state.battery_percent;
-    if (state.charger) { S.chg = !!state.charger.enabled; if (state.charger.start != null) S.start = state.charger.start; if (state.charger.stop != null) S.stop = state.charger.stop; }
+    if (typeof state.charger_enabled === 'boolean') S.chg = state.charger_enabled;
+    if (typeof state.charger_start === 'number') S.start = state.charger_start;
+    if (typeof state.charger_stop === 'number') S.stop = state.charger_stop;
+    if (typeof state.fn_lock === 'boolean') S.fnlock = state.fn_lock;
+    if (typeof state.win_key_disable === 'boolean') S.winoff = state.win_key_disable;
+    if (typeof state.win_fn_swap === 'boolean') S.swap = state.win_fn_swap;
+    if (typeof state.rgb_brightness === 'number') S.bright = Math.round(state.rgb_brightness * 100 / 255);
+    if (state.rgb_effect) S.effect = norm(state.rgb_effect);
+    if (Array.isArray(state.rgb_color)) S.rgb = rgbToHex(state.rgb_color);
+    if (typeof state.kb_sleep_secs === 'number') S.sleep = state.kb_sleep_secs;
+    if (typeof state.turbo_mode === 'number') S.turbo = state.turbo_mode;
+    if (typeof state.epp === 'number') S.epp = state.epp;
+    if (typeof state.fan_offset === 'number') S.offset = signedOffset(state.fan_offset);
+    if (state.active_curve) { applySavedCurve(state.active_curve); S.curveOn = true; }
   }
   if (gpu) applyGpu(gpu);
   if (mux) {
-    if (typeof mux.battery_percent === 'number') S.bat = mux.battery_percent;
-    sim.lowbat = typeof mux.battery_percent === 'number' && mux.battery_percent < 10;
+    if (typeof mux.battery_percent === 'number') { S.bat = mux.battery_percent; sim.lowbat = S.bat < 10; }
+    if (typeof mux.nvram_available === 'boolean') S.nvramAvail = mux.nvram_available;
+    if (typeof mux.size === 'number') S.nvramSize = mux.size;
+    if (typeof mux.expected_size === 'number') S.nvramExpected = mux.expected_size;
     if (mux.mode) S.mux = norm(mux.mode);
-    if (mux.pending) S.pending = norm(mux.pending);
   }
   if (Array.isArray(snaps)) S.snaps = snaps;
   if (Array.isArray(custom)) S.custom = custom;
-  if (Array.isArray(curves)) S.savedCurves = curves;
-  if (Array.isArray(log)) S.log = log.map((l, i) => ({ seq: l.seq != null ? l.seq : log.length - i, a: l.action || l.request || '', s: l.ok === false ? 'ERR' : 'OK', d: l.detail || '' }));
+  if (Array.isArray(curves)) { S.savedCurves = curves; if (!S.savedCurve && curves.length) S.savedCurve = curves[0]; }
+  if (Array.isArray(log)) S.log = mapLog(log);
   render();
 }
 
@@ -163,23 +223,33 @@ function applyTelemetry(t) {
 
 function applyGpu(g) {
   if (!g) return;
+  S.gpuAvail = !!g.available;
+  S.d3cold = !!g.d3cold_suspended;
+  if (g.name) S.gpuName = g.name;
   if (typeof g.temp_c === 'number') S.gpu = Math.round(g.temp_c);
-  if (typeof g.utilization === 'number') S.gpuUtil = g.utilization;
-  if (typeof g.power_w === 'number') S.gpuPower = g.power_w;
-  S.d3cold = !!g.d3cold;
+  S.gpuUtil = typeof g.utilization_pct === 'number' ? g.utilization_pct : null;
+  S.gpuPower = typeof g.power_mw === 'number' ? +(g.power_mw / 1000).toFixed(1) : null;
 }
 
 function pollLive() {
-  if (DEMO_MODE || document.hidden || sim.offline) return;
+  if (DEMO_MODE || document.hidden) return;
+  const wasOffline = !!sim.offline;
   Promise.allSettled([apiFetch('GET', '/api/status'), apiFetch('GET', '/api/telemetry'), apiFetch('GET', '/api/gpu')])
     .then(results => {
       const [status, telemetry, gpu] = results.map(r => r.status === 'fulfilled' ? r.value : null);
       sim.offline = results[0].status === 'rejected' || results[1].status === 'rejected';
+      if (wasOffline && !sim.offline) {
+        hydrateAll();
+        return;
+      }
       if (status) {
         if (status.power_profile) { S.profile = norm(status.power_profile); delete sim.unknown; }
         if (status.fan_mode) S.fan = norm(status.fan_mode);
         sim.gated = status.gate !== 'Verified';
         sim.handoff = !!status.thermal_handoff;
+        S.curveOn = !!status.curve_active;
+        if (typeof status.fan_offset === 'number') S.offset = signedOffset(status.fan_offset);
+        if (typeof status.battery_percent === 'number') { S.bat = status.battery_percent; sim.lowbat = S.bat < 10; }
       }
       if (telemetry) applyTelemetry(telemetry);
       if (gpu) applyGpu(gpu);
@@ -200,7 +270,7 @@ function gauge(name, part, temp, duty, rpm, col) {
   return `<svg class="gauge" viewBox="0 0 260 226" role="img" aria-label="${name} ${temp} derajat, fan ${duty} persen">${ticks}
  <path d="${arc(1)}" fill="none" stroke="var(--s2)" stroke-width="8"/><path d="${arc(off ? 0 : duty / 100)}" fill="none" stroke="${col}" stroke-width="8"/>
  <text x="130" y="76" style="font-size:16px;font-weight:700">${name}</text><text x="130" y="90" class="m">${part}</text>
- <text x="130" y="137" style="font-size:52px;font-weight:700">${off ? '--' : temp + '\u00b0'}</text><text x="130" y="154" class="m">${off ? 'no data' : rpm + ' RPM'}
+ <text x="130" y="137" style="font-size:52px;font-weight:700">${off ? '--' : temp + '\u00b0'}</text><text x="130" y="154" class="m">${off ? 'no data' : rpm + ' RPM'}</text>
  <text x="130" y="214" style="font-size:13px">Fan ${off ? '--' : duty + '%'}</text></svg>`;
 }
 function history() {
@@ -230,15 +300,17 @@ const keyboard = () => `<div class="kbd" style="--kc:${S.rgb};--ko:${S.bright ? 
 function stat(name, part, temp, duty, rpm, extra) {
   const off = sim.offline, gpu = name === 'GPU', c = temp >= 90 ? 'var(--bad)' : gpu ? 'var(--gpu)' : 'var(--acc)', h = S.hist.map(x => x[gpu ? 1 : 0]);
   const v = x => off ? '--' : x, pts = h.map((t, i) => (i * 200 / 59).toFixed(1) + ' ' + (48 - (Math.max(30, Math.min(100, t)) - 30) * .66).toFixed(1)).join('L');
-  const load = gpu ? 37 : Math.max(5, Math.min(99, Math.round((temp - 35) * 1.4)));
-  const cell = (k, val, u) => `<div><span>${k}</span><b>${v(val)}<small>${off ? '' : u}</small></b></div>`;
-  const bar = (k, pc, txt) => `<div class="lbar"><span>${k}</span><i><em style="width:${off ? 0 : pc}%"></em></i><b>${v(txt)}</b></div>`;
-  const extraViz = gpu ? `<div class="sub">Memory & power</div>${bar('VRAM', 39, '3.1 / 8 GB')}${bar('Power', 42, '42 / 100 W')}${bar('Load', 37, '37%')}`
-    : `<div class="sub">Core load (6P + 4E)</div><div class="cores">${Array.from({ length: 10 }, (_, i) => `<i class="${i > 5 ? 'e' : ''}"><em style="height:${off ? 0 : Math.max(6, Math.min(100, Math.round(load + Math.sin(i * 2.3 + temp) * 24)))}%"></em></i>`).join('')}</div>`;
+  const gIdle = gpu && (!S.gpuAvail || S.d3cold);
+  const load = gpu ? (gIdle || S.gpuUtil == null ? null : S.gpuUtil) : Math.max(5, Math.min(99, Math.round((temp - 35) * 1.4)));
+  const cell = (k, val, u) => `<div><span>${k}</span><b>${val == null ? '--' : v(val)}<small>${off || val == null ? '' : u}</small></b></div>`;
+  const bar = (k, pc, txt) => `<div class="lbar"><span>${k}</span><i><em style="width:${off || pc == null ? 0 : pc}%"></em></i><b>${off || txt == null ? '--' : txt}</b></div>`;
+  const extraViz = gpu
+    ? `<div class="sub">GPU status (${S.d3cold ? 'D3cold' : S.gpuAvail ? 'Active' : 'Unavailable'})</div>${bar('Power', S.gpuPower != null ? Math.min(100, S.gpuPower) : null, S.gpuPower != null ? S.gpuPower + ' / 100 W' : null)}${bar('Load', load, load != null ? load + '%' : null)}`
+    : `<div class="sub">Core load (est.)</div><div class="cores">${Array.from({ length: 10 }, (_, i) => `<i class="${i > 5 ? 'e' : ''}"><em style="height:${off ? 0 : Math.max(6, Math.min(100, Math.round(load + Math.sin(i * 2.3 + temp) * 24)))}%"></em></i>`).join('')}</div>`;
   return `<div class="card c3 tele" style="--c:${c}"><div class="row between"><h2><span class="mk"></span> ${name}</h2><span class="small mute">${part}</span></div>
  <div class="row between"><div class="big">${v(temp + '\u00b0')}</div><div class="rng small mute">min ${v(Math.round(Math.min(...h)) + '\u00b0')}<br>maks ${v(Math.round(Math.max(...h)) + '\u00b0')}</div></div>
  <svg viewBox="0 0 200 50" preserveAspectRatio="none" style="width:100%;height:50px" aria-hidden="true">${[2, 25, 48].map(y => `<line x1="0" x2="200" y1="${y}" y2="${y}" stroke="var(--line)" stroke-width=".6"/>`).join('')}${off ? '' : `<path d="M${pts}L200 50L0 50Z" fill="${c}" opacity=".1"/><path d="M${pts}" fill="none" stroke="${c}" stroke-width="1.5" vector-effect="non-scaling-stroke"/>`}</svg>
- <div class="cells">${cell('Clock', gpu ? 2115 : (2.4 + load * .023).toFixed(1), gpu ? ' MHz' : ' GHz')}${cell('Load', load, '%')}${cell('Fan', rpm, ' RPM')}${cell('Duty', duty, '%')}</div>
+ <div class="cells">${cell('Power', gpu ? S.gpuPower : null, ' W')}${cell('Load', load, '%')}${cell('Fan', rpm, ' RPM')}${cell('Duty', duty, '%')}</div>
  ${extraViz}${extra}</div>`;
 }
 function starCore() {
@@ -299,11 +371,11 @@ const PAGES = [
  <div class="row"><input type="text" id="cname" placeholder="Nama profile" aria-label="Nama profile"><button class="pri" data-do="csave" ${locked() || sim.unknown ? 'disabled' : ''}>Save current settings</button></div></div></div>`,
 
   () => `<div class="grid"><div class="card c3"><h2>Fan mode</h2><div class="list">${FANS.map((f) => `<button data-do="fan:${f}" aria-pressed="${S.fan === f}" ${dis()}><b>${FANTXT[f][0]}</b></button>`).join('')}</div>
- ${range('offset', 'Offset', -20, 20, '%')}</div>
- <div class="card c9"><div class="row between"><h2>Fan curve</h2><div class="row"><span class="seg">${['cpu', 'gpu'].map((k) => `<button data-do="ct:${k}" aria-pressed="${S.ct === k}">${k.toUpperCase()}</button>`).join('')}</span><select aria-label="Saved curves">${S.savedCurves.length ? S.savedCurves.map((c) => `<option>${esc(typeof c === 'string' ? c : c.name)}</option>`).join('') : '<option>Silent night</option><option>Render</option>'}</select></div></div>${curveSvg()}
+ ${range('offset', 'Offset', -20, 20, '%')}${tgl('antidust', 'Anti-dust', 'Mode pembersihan kipas')}</div>
+ <div class="card c9"><div class="row between"><h2>Fan curve</h2><div class="row"><span class="seg">${['cpu', 'gpu'].map((k) => `<button data-do="ct:${k}" aria-pressed="${S.ct === k}">${k.toUpperCase()}</button>`).join('')}</span><select id="saved-curve" data-k="savedCurve" aria-label="Saved curves" ${dis()}>${S.savedCurves.length ? S.savedCurves.map((c) => { const nm = typeof c === 'string' ? c : c.name; return `<option value="${esc(nm)}" ${S.savedCurve === nm ? 'selected' : ''}>${esc(nm)}</option>`; }).join('') : '<option value="">(no saved curves)</option>'}</select></div></div>${curveSvg()}
  <table class="pts"><tr><th>Titik</th>${S.curve[S.ct].map((q, i) => `<th>${i + 1}</th>`).join('')}</tr>${['Suhu \u00b0C', 'Duty %'].map((n, j) => `<tr><th class="mute">${n}</th>${S.curve[S.ct].map((q, i) => `<td><input type="number" value="${q[j]}" data-cv="${i}:${j}" aria-label="${n} titik ${i + 1}"></td>`).join('')}</tr>`).join('')}</table>
  <div class="row between"><div class="row small"><label>Hysteresis <input type="number" min="1" max="10" value="${S.hys}" data-k="hys"> \u00b0C</label><label>Poll <input type="number" min="1" max="10" value="${S.poll}" data-k="poll"> s</label></div>
- <div class="row"><button data-do="clear" ${dis()}>Clear</button><button class="pri" data-do="apply" ${dis()}>Apply curve</button></div></div></div></div>`,
+ <div class="row"><input type="text" id="cvname" placeholder="Nama curve" value="${esc(S.curveName)}" aria-label="Nama curve"><button data-do="cvsave" ${dis()}>Save curve</button><button data-do="clear" ${dis()}>Clear</button><button class="pri" data-do="apply" ${dis()}>Apply curve</button></div></div></div></div>`,
 
   () => `<div class="card"><div class="row between"><h2>Keyboard backlight</h2></div>${keyboard()}</div>
  <div class="grid"><div class="card c4"><h2>Color</h2><div class="row">${[['#4682b4', 'Steel blue'], ['#10b981', 'Emerald'], ['#f59e0b', 'Amber'], ['#dc143c', 'Crimson'], ['#ffffff', 'White']].map(([c, n]) => `<button class="sw" data-do="rgb:${c}" style="background:${c}" aria-label="${n}" title="${n}" ${dis()}></button>`).join('')}<input type="color" data-k="rgb" value="${S.rgb}" aria-label="Custom color" ${dis()}></div>${range('bright', 'Brightness', 0, 100, '%')}${range('sleep', 'Sleep timer', 0, 255, ' s', 5)}</div>
@@ -311,13 +383,20 @@ const PAGES = [
  <div class="card c3"><h2>Keys</h2>${tgl('fnlock', 'Fn Lock')}${tgl('winoff', 'Disable Win key')}${tgl('swap', 'Swap Win and Fn')}</div></div>`,
 
   () => `<div class="grid"><div class="card c6"><h2>FlexiCharger</h2>${tgl('chg', 'Batas pengisian', '')}${range('start', 'Mulai charge di bawah', 40, 90, '%')}${range('stop', 'Berhenti di', 70, 100, '%')}</div>
- <div class="card c6"><h2>Display</h2><span class="small mute">Refresh rate</span><div class="seg">${[60, 144].map((h) => `<button data-do="hz:${h}" aria-pressed="${S.hz === h}">${h} Hz</button>`).join('')}</div><span class="small mute">Scaling</span><div class="seg">${[100, 125, 150].map((d) => `<button data-do="dpi:${d}" aria-pressed="${S.dpi === d}">${d}%</button>`).join('')}</div></div>
+ <div class="card c6"><h2>Display</h2><span class="small mute">Refresh rate</span><div class="seg">${[60, 100, 144].map((h) => `<button data-do="hz:${h}" aria-pressed="${S.hz === h}">${h} Hz</button>`).join('')}</div><span class="small mute">Scaling</span><div class="seg">${[100, 125, 150].map((d) => `<button data-do="dpi:${d}" aria-pressed="${S.dpi === d}">${d}%</button>`).join('')}</div></div>
  <div class="card"><h2>Privacy</h2>${tgl('cam', 'Webcam', '', true)}${tgl('mic', 'Microphone', '', true)}</div></div>`,
 
-  () => { const bat = sim.lowbat ? 7 : S.bat, d3 = !sim.offline && S.gpu < 50, na = sim.offline || d3; return `<div class="grid"><div class="card c5"><div class="row between"><h2>RTX 4060 Mobile</h2><span class="chip ${d3 ? '' : 'ok'}">${sim.offline ? 'No data' : d3 ? 'D3cold (tidur)' : 'Active'}</span></div>
- <table><tr><td>Temperature</td><td>${na ? '--' : S.gpu + ' \u00b0C'}</td></tr><tr><td>Utilization</td><td>${na ? '--' : '37%'}</td></tr><tr><td>Power</td><td>${na ? '--' : '42 W'}</td></tr></table></div>
- <div class="card c7"><h2>GPU MUX switch</h2><div class="gate" style="grid-template-columns:1fr 1fr">${[['mshybrid', 'MSHybrid', 'iGPU + dGPU, hemat daya'], ['dgpu', 'dGPU only', 'Latency rendah, boros daya']].map(([id, n, s]) => `<button data-do="mux:${id}" aria-pressed="${S.mux === id}" ${locked() || bat < 10 ? 'disabled' : ''}><i></i><b>${n}</b></button>`).join('')}</div>
- <div class="row"><span class="chip ${bat < 10 ? 'bad' : 'ok'}">Baterai ${bat}% ${bat < 10 ? '(butuh minimal 10%)' : ''}</span>${S.pending ? `<span class="chip warn">Pending: ${S.pending}, aktif setelah reboot</span>` : ''}</div></div></div>`; },
+  () => {
+    const bat = sim.lowbat ? 7 : S.bat;
+    const d3 = !sim.offline && S.d3cold;
+    const na = sim.offline || !S.gpuAvail || d3;
+    const nvramMismatch = S.nvramAvail && S.nvramSize != null && S.nvramSize !== S.nvramExpected;
+    const muxDisabled = locked() || bat < 10 || !S.nvramAvail || nvramMismatch;
+    return `<div class="grid"><div class="card c5"><div class="row between"><h2>${esc(S.gpuName)}</h2><span class="chip ${na ? '' : 'ok'}">${sim.offline ? 'No data' : d3 ? 'D3cold (tidur)' : S.gpuAvail ? 'Active' : 'Unavailable'}</span></div>
+ <table><tr><td>Temperature</td><td>${na ? '--' : S.gpu + ' \u00b0C'}</td></tr><tr><td>Utilization</td><td>${na || S.gpuUtil == null ? '--' : S.gpuUtil + '%'}</td></tr><tr><td>Power</td><td>${na || S.gpuPower == null ? '--' : S.gpuPower + ' W'}</td></tr></table></div>
+ <div class="card c7"><h2>GPU MUX switch</h2><div class="gate" style="grid-template-columns:1fr 1fr">${[['mshybrid', 'MSHybrid', 'iGPU + dGPU, hemat daya'], ['dgpu', 'dGPU only', 'Latency rendah, boros daya']].map(([id, n, s]) => `<button data-do="mux:${id}" aria-pressed="${S.mux === id}" ${muxDisabled ? 'disabled' : ''}><i></i><b>${n}</b></button>`).join('')}</div>
+ <div class="row"><span class="chip ${bat < 10 ? 'bad' : 'ok'}">Baterai ${bat}% ${bat < 10 ? '(butuh minimal 10%)' : ''}</span>${!S.nvramAvail ? '<span class="chip warn">NVRAM tidak tersedia (butuh service LocalSystem/elevated)</span>' : nvramMismatch ? `<span class="chip warn">NVRAM Setup ${S.nvramSize} B != ${S.nvramExpected} B (write diblokir demi keamanan)</span>` : ''}${S.pending ? `<span class="chip warn">Pending: ${S.pending}, aktif setelah reboot</span>` : ''}</div></div></div>`;
+  },
 
   () => `<div class="card"><h2>Snapshots</h2><div class="row"><input type="text" id="sname" placeholder="Nama snapshot" aria-label="Nama snapshot"><button class="pri" data-do="ssave" ${dis()}>Save snapshot</button></div><table>${S.snaps.map((n, i) => `<tr><td><b>${esc(n)}</b></td><td style="text-align:right"><button data-do="sapply:${i}" ${dis()}>Apply</button> <button data-do="sdel:${i}" ${dis()}>Delete</button></td></tr>`).join('')}</table></div>
  <div class="card"><div class="row between"><h2>Action log</h2><button data-do="refresh">Refresh log</button></div><div class="scroll"><table><tr><th>Seq</th><th>Request</th><th>Status</th><th>Detail</th></tr>${S.log.map((l) => `<tr><td>${l.seq}</td><td>${l.a}</td><td style="color:var(--${l.s === 'OK' ? 'ok' : 'bad'})">${l.s}</td><td class="mute">${esc(l.d)}</td></tr>`).join('') || '<tr><td colspan="4" class="mute">Belum ada request. Ubah salah satu setelan.</td></tr>'}</table></div></div>`];
@@ -371,6 +450,7 @@ function render() {
 function confirmDlg(title, body, okLabel, onOk) {
   const d = document.createElement('dialog');
   d.innerHTML = `<h3>${title}</h3><p>${body}</p><div class="row"><button data-x="no">Batal</button><button data-x="ok">${okLabel}</button></div>`;
+  d.addEventListener('close', () => d.remove());
   d.addEventListener('click', (e) => {
     const x = e.target.closest('[data-x]');
     if (!x) return;
@@ -391,12 +471,36 @@ function palette() {
     ['Refresh log', 'refresh'],
   ];
   const d = document.createElement('dialog');
-  d.id = 'dlg'; d.className = 'pal';
-  d.innerHTML = `<input placeholder="Ketik perintah..." list="palist"><datalist id="palist">${cmds.map(c => `<option value="${c[0]}">`).join('')}</datalist><div class="palist">${cmds.map(c => `<button data-do="${c[1]}">${c[0]}</button>`).join('')}</div>`;
+  d.className = 'pal';
+  d.innerHTML = `<input placeholder="Ketik perintah..." aria-label="Cari perintah"><div class="palist">${cmds.map(c => `<button data-do="${c[1]}">${c[0]}</button>`).join('')}</div>`;
+  const inp = d.querySelector('input');
+  const btns = Array.from(d.querySelectorAll('.palist button'));
+  inp.addEventListener('input', () => {
+    const q = inp.value.trim().toLowerCase();
+    for (const b of btns) b.hidden = !!q && !b.textContent.toLowerCase().includes(q);
+  });
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const first = btns.find((b) => !b.hidden);
+      if (first) { e.preventDefault(); d.close(); run(first.dataset.do); }
+    }
+  });
+  d.addEventListener('close', () => d.remove());
   d.addEventListener('click', (e) => { const b = e.target.closest('[data-do]'); if (b) { d.close(); run(b.dataset.do); } });
   document.body.append(d);
   d.showModal();
-  d.querySelector('input').focus();
+  inp.focus();
+}
+
+function buildCurvePayload(name) {
+  return {
+    name: name || S.curveName || 'custom',
+    cpu_points: S.curve.cpu.map(([t, d]) => ({ temp_c: Math.round(t), duty_percent: Math.round(d) })),
+    gpu_points: S.curve.gpu.map(([t, d]) => ({ temp_c: Math.round(t), duty_percent: Math.round(d) })),
+    hysteresis_c: Math.max(1, Math.min(10, Math.round(+S.hys || 3))),
+    poll_interval_ms: Math.max(500, Math.round((+S.poll || 2) * 1000)),
+    min_write_interval_ms: 1500,
+  };
 }
 
 async function run(cmd) {
@@ -428,31 +532,109 @@ async function run(cmd) {
     else api('POST', '/api/fan/mode', { mode: v }, () => { S.fan = v; if (v !== 'custom') S.curveOn = false; });
     return;
   }
-  if (k === 'apply') { api('POST', '/api/fan/curve', { name: 'custom', cpu_points: S.curve.cpu.map(([t, d]) => ({ temp_c: t, duty_percent: d })), gpu_points: S.curve.gpu.map(([t, d]) => ({ temp_c: t, duty_percent: d })), hysteresis_c: S.hys, poll_interval_ms: S.poll * 1000, min_write_interval_ms: 1500 }, () => { S.fan = 'custom'; S.curveOn = true; }); return; }
+  if (k === 'apply') {
+    const nm = $('#cvname')?.value.trim() || S.curveName || 'custom';
+    api('POST', '/api/fan/curve', buildCurvePayload(nm), () => { S.curveName = nm; S.fan = 'custom'; S.curveOn = true; });
+    return;
+  }
+  if (k === 'cvsave') {
+    const nm = ($('#cvname')?.value || '').trim();
+    if (!nm) { toast('Masukkan nama curve dulu', true); return; }
+    api('POST', '/api/fancurves', buildCurvePayload(nm), (res) => {
+      S.curveName = nm;
+      S.savedCurve = nm;
+      if (res && Array.isArray(res.curves)) S.savedCurves = res.curves;
+    });
+    return;
+  }
   if (k === 'clear') { api('DELETE', '/api/fan/curve', undefined, () => { S.fan = 'auto'; S.curveOn = false; }); return; }
-  if (k === 'rgb') { const n = parseInt(v.slice(1), 16); api('POST', '/api/rgb/color', { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 }, () => { S.rgb = v; }); return; }
+  if (k === 'rgb') { const rgb = hexToRgb(v); api('POST', '/api/rgb/color', rgb, () => { S.rgb = v; }); return; }
   if (k === 'fx') { api('POST', '/api/rgb', { effect: v }, () => { S.effect = v; }); return; }
   if (k === 'tgl') {
-    if (v === 'fnlock') S.fnlock = !S.fnlock;
-    else if (v === 'winoff') S.winoff = !S.winoff;
-    else if (v === 'swap') S.swap = !S.swap;
-    else if (v === 'chg') { S.chg = !S.chg; api('POST', '/api/charger', { enable: S.chg, start: S.start, stop: S.stop }); render(); return; }
-    api('POST', '/api/keyboard', { fn_lock: S.fnlock, win_key_disable: S.winoff, win_fn_swap: S.swap });
+    if (v === 'chg') {
+      const next = !S.chg;
+      api('POST', '/api/charger', { enable: next, start: +S.start, stop: +S.stop }, () => { S.chg = next; });
+      return;
+    }
+    if (v === 'antidust') {
+      const next = !S.antidust;
+      api('POST', '/api/fan/antidust', { enable: next }, () => { S.antidust = next; });
+      return;
+    }
+    const next = { fn_lock: S.fnlock, win_key_disable: S.winoff, win_fn_swap: S.swap };
+    if (v === 'fnlock') next.fn_lock = !S.fnlock;
+    else if (v === 'winoff') next.win_key_disable = !S.winoff;
+    else if (v === 'swap') next.win_fn_swap = !S.swap;
+    else return;
+    api('POST', '/api/keyboard', next, () => {
+      S.fnlock = next.fn_lock;
+      S.winoff = next.win_key_disable;
+      S.swap = next.win_fn_swap;
+    });
     return;
   }
-  if (k === 'turbo') { S.turbo = S.turbo ? 0 : 1; api('POST', '/api/power/turbo', { ac: true, mode: S.turbo ? 2 : 0 }); return; }
+  if (k === 'turbo') {
+    const next = S.turbo ? 0 : 2;
+    api('POST', '/api/power/turbo', { ac: true, mode: next }, () => { S.turbo = next; });
+    return;
+  }
   if (k === 'mux') {
     if (S.bat < 10) { toast('Baterai < 10%, tidak bisa ganti MUX', true); return; }
-    confirmDlg('Ganti MUX', 'Pindah ke ' + v + '? Window akan restart.', 'Ya', () => api('POST', '/api/mux/nvram', { mode: v }, () => { S.mux = v; S.pending = v; }));
+    confirmDlg('Ganti MUX', 'Pindah ke ' + v + '? Perubahan aktif setelah reboot.', 'Ya', () => api('POST', '/api/mux/nvram', { mode: v }, () => { S.mux = v; S.pending = v; }));
     return;
   }
-  if (k === 'csave') { api('POST', '/api/profiles/custom', { name: S.curveName || 'Custom', ec_profile: S.profile, turbo_mode: S.turbo, epp: S.epp, fan_mode: S.fan }); return; }
-  if (k === 'capply') { api('POST', '/api/profiles/custom/apply', { index: +v }, () => {}); return; }
-  if (k === 'cdel') { api('DELETE', '/api/profiles/custom', { index: +v }, () => {}); return; }
-  if (k === 'ssave') { api('POST', '/api/snapshots', { name: S.curveName || 'Snapshot' }); return; }
-  if (k === 'sapply') { api('POST', '/api/snapshots/apply', { index: +v }, () => {}); return; }
-  if (k === 'sdel') { api('DELETE', '/api/snapshots', { index: +v }, () => {}); return; }
-  if (k === 'refresh') { apiFetch('GET', '/api/log').then((r) => { S.log = r || []; render(); }).catch(() => {}); return; }
+  if (k === 'csave') {
+    const name = ($('#cname')?.value || '').trim();
+    if (!name) { toast('Masukkan nama profile dulu', true); return; }
+    api('POST', '/api/profiles/custom', {
+      name,
+      ec_profile: toRustEcProfile(S.profile),
+      turbo_mode: +S.turbo,
+      epp: +S.epp,
+      fan_mode: toRustFanMode(S.fan),
+    }, (res) => { if (Array.isArray(res)) S.custom = res; });
+    return;
+  }
+  if (k === 'capply') {
+    const item = S.custom[+v];
+    if (!item) return;
+    api('POST', '/api/profiles/custom/apply', { name: item.name }, () => { hydrateAll(); });
+    return;
+  }
+  if (k === 'cdel') {
+    const item = S.custom[+v];
+    if (!item) return;
+    api('DELETE', '/api/profiles/custom', { name: item.name }, (res) => { if (Array.isArray(res)) S.custom = res; });
+    return;
+  }
+  if (k === 'ssave') {
+    const name = ($('#sname')?.value || '').trim();
+    if (!name) { toast('Masukkan nama snapshot dulu', true); return; }
+    api('POST', '/api/snapshots', { name }, () => {
+      if (DEMO_MODE) { if (!S.snaps.includes(name)) S.snaps.push(name); return; }
+      apiFetch('GET', '/api/snapshots').then((list) => { if (Array.isArray(list)) { S.snaps = list; render(); } }).catch(() => {});
+    });
+    return;
+  }
+  if (k === 'sapply') {
+    const name = S.snaps[+v];
+    if (!name) return;
+    api('POST', '/api/snapshots/apply', { name }, () => { hydrateAll(); });
+    return;
+  }
+  if (k === 'sdel') {
+    const name = S.snaps[+v];
+    if (!name) return;
+    api('DELETE', '/api/snapshots', { name }, (res) => {
+      if (res && Array.isArray(res.snapshots)) S.snaps = res.snapshots;
+      else S.snaps = S.snaps.filter((n) => n !== name);
+    });
+    return;
+  }
+  if (k === 'refresh') {
+    apiFetch('GET', '/api/log').then((r) => { S.log = mapLog(r); render(); }).catch((e) => toast(e.message, true));
+    return;
+  }
   if (k === 'hz') { if (window.chromastarDisplay) window.chromastarDisplay.setHz(+v); else toast('Display switch tersedia lewat chromastar-ui di Windows'); S.hz = +v; render(); return; }
   if (k === 'dpi') { if (window.chromastarDisplay) window.chromastarDisplay.setDpi(+v); else toast('Display switch tersedia lewat chromastar-ui di Windows'); S.dpi = +v; render(); return; }
 }
@@ -465,40 +647,80 @@ document.addEventListener('change', (e) => {
   const el = e.target.closest('[data-k]');
   if (!el) return;
   const k = el.dataset.k;
-  if (el.type === 'checkbox') S[k] = el.checked;
-  else if (el.type === 'number') S[k] = +el.value;
-  else S[k] = el.value;
+  const val = el.type === 'checkbox' ? el.checked : (el.type === 'number' || el.type === 'range' || k === 'turbo' ? +el.value : el.value);
+  S[k] = val;
+  if (k === 'turbo') { api('POST', '/api/power/turbo', { ac: true, mode: +val }); return; }
+  if (k === 'epp') { api('POST', '/api/power/epp', { ac: true, percent: +val }); return; }
+  if (k === 'offset') { api('POST', '/api/fan/offset', { offset: unsignedOffset(val) }); return; }
+  if (k === 'rgb') { api('POST', '/api/rgb/color', hexToRgb(val)); return; }
+  if (k === 'bright') { api('POST', '/api/rgb', { brightness: Math.round(Math.max(0, Math.min(100, +val)) * 255 / 100) }); return; }
+  if (k === 'sleep') { api('POST', '/api/keyboard/sleep', { seconds: Math.max(0, Math.min(255, Math.round(+val))) }); return; }
+  if (k === 'start' || k === 'stop') {
+    let start = Math.round(+S.start), stop = Math.round(+S.stop);
+    if (start >= stop) {
+      if (k === 'start') stop = Math.min(100, start + 5);
+      else start = Math.max(0, stop - 5);
+      S.start = start; S.stop = stop;
+    }
+    api('POST', '/api/charger', { enable: S.chg, start, stop });
+    return;
+  }
+  if (k === 'savedCurve' && val) {
+    api('POST', '/api/fancurves/load', { name: val }, (res) => { if (res && res.curve) applySavedCurve(res.curve); });
+    return;
+  }
   render();
 });
 document.addEventListener('input', (e) => {
   const el = e.target.closest('[data-k]');
   if (!el || el.type === 'checkbox') return;
   const k = el.dataset.k;
-  S[k] = el.type === 'number' ? +el.value : el.value;
+  const val = el.type === 'number' || el.type === 'range' || k === 'turbo' ? +el.value : el.value;
+  S[k] = val;
+  const out = document.querySelector(`[data-out="${k}"]`);
+  if (out) out.textContent = val + (el.dataset.unit || '');
 });
-document.addEventListener('input', (e) => {
+document.addEventListener('change', (e) => {
   const el = e.target.closest('[data-cv]');
   if (!el) return;
-  const [part, idx] = el.dataset.cv.split(':');
-  S.curve[part][+idx] = [+el.value, S.curve[part][+idx][1]];
+  const [idx, field] = el.dataset.cv.split(':').map(Number);
+  const pts = S.curve[S.ct];
+  if (!pts || !pts[idx]) return;
+  const v = Math.round(+el.value);
+  if (field === 0) pts[idx][0] = Math.max(30, Math.min(100, v));
+  else pts[idx][1] = Math.max(25, Math.min(100, v));
+  pts.sort((a, b) => a[0] - b[0]);
   render();
 });
 let drag = null;
 document.addEventListener('pointerdown', (e) => {
   const pt = e.target.closest('#curve [data-pt]');
   if (!pt) return;
-  drag = { part: pt.dataset.part, idx: +pt.dataset.idx };
+  drag = { part: S.ct, idx: +pt.dataset.pt };
   pt.setPointerCapture(e.pointerId);
 });
 document.addEventListener('pointermove', (e) => {
   if (!drag) return;
-  const box = $('#curve').getBoundingClientRect();
-  const t = Math.max(20, Math.min(100, Math.round((e.clientX - box.left) / box.width * 80) + 20));
-  const d = Math.max(0, Math.min(100, Math.round((1 - (e.clientY - box.top) / box.height) * 100)));
-  S.curve[drag.part][drag.idx] = [t, d];
-  render();
+  const svg = $('#curve');
+  if (!svg) return;
+  const box = svg.getBoundingClientRect();
+  const sx = ((e.clientX - box.left) / box.width) * 870;
+  const sy = ((e.clientY - box.top) / box.height) * 326;
+  const t = Math.max(30, Math.min(100, Math.round(30 + (sx - 44) * (70 / 800))));
+  const d = Math.max(25, Math.min(100, Math.round((300 - sy) / 2.8)));
+  const pts = S.curve[drag.part];
+  if (pts && pts[drag.idx]) {
+    pts[drag.idx] = [t, d];
+    render();
+  }
 });
-document.addEventListener('pointerup', () => { drag = null; });
+document.addEventListener('pointerup', () => {
+  if (drag && S.curve[drag.part]) {
+    S.curve[drag.part].sort((a, b) => a[0] - b[0]);
+    render();
+  }
+  drag = null;
+});
 document.addEventListener('keydown', (e) => {
   if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); palette(); }
 });

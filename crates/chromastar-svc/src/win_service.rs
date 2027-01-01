@@ -104,8 +104,8 @@ pub const SERVICE_RUNNING: u32 = 0x4;
 struct ServiceContext {
     status_handle: ServiceStatusHandle,
     shutdown: Arc<AtomicBool>,
-    suspend_cb: Box<dyn Fn() + Send + Sync>,
-    resume_cb: Box<dyn Fn() + Send + Sync>,
+    suspend_cb: Arc<dyn Fn() + Send + Sync>,
+    resume_cb: Arc<dyn Fn() + Send + Sync>,
 }
 
 #[cfg(windows)]
@@ -134,32 +134,40 @@ unsafe extern "system" fn service_handler(
     _event_data: *mut std::ffi::c_void,
     _context: *mut std::ffi::c_void,
 ) -> u32 {
-    let guard = ctx().lock().expect("service ctx poisoned");
-    let Some(sc) = guard.as_ref() else {
-        return NO_ERROR;
-    };
-    match control {
-        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
-            sc.shutdown.store(true, Ordering::SeqCst);
-            let status = ServiceStatus {
-                dw_service_type: SERVICE_WIN32_OWN_PROCESS,
-                dw_current_state: SERVICE_STOP_PENDING,
-                dw_controls_accepted: SERVICE_ACCEPT_STOP
-                    | SERVICE_ACCEPT_SHUTDOWN
-                    | SERVICE_ACCEPT_POWEREVENT,
-                dw_win32_exit_code: 0,
-                dw_service_specific_exit_code: 0,
-                dw_check_point: 0,
-                dw_wait_hint: 3000,
-            };
-            unsafe { SetServiceStatus(sc.status_handle, &status) };
-        }
-        SERVICE_CONTROL_POWEREVENT => match event {
-            PBT_APMSUSPEND => (sc.suspend_cb)(),
-            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => (sc.resume_cb)(),
+    let mut power_cb: Option<Arc<dyn Fn() + Send + Sync>> = None;
+    {
+        let guard = ctx().lock().expect("service ctx poisoned");
+        let Some(sc) = guard.as_ref() else {
+            return NO_ERROR;
+        };
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                sc.shutdown.store(true, Ordering::SeqCst);
+                let status = ServiceStatus {
+                    dw_service_type: SERVICE_WIN32_OWN_PROCESS,
+                    dw_current_state: SERVICE_STOP_PENDING,
+                    dw_controls_accepted: SERVICE_ACCEPT_STOP
+                        | SERVICE_ACCEPT_SHUTDOWN
+                        | SERVICE_ACCEPT_POWEREVENT,
+                    dw_win32_exit_code: 0,
+                    dw_service_specific_exit_code: 0,
+                    dw_check_point: 0,
+                    dw_wait_hint: 3000,
+                };
+                unsafe { SetServiceStatus(sc.status_handle, &status) };
+            }
+            SERVICE_CONTROL_POWEREVENT => match event {
+                PBT_APMSUSPEND => power_cb = Some(Arc::clone(&sc.suspend_cb)),
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                    power_cb = Some(Arc::clone(&sc.resume_cb))
+                }
+                _ => {}
+            },
             _ => {}
-        },
-        _ => {}
+        }
+    }
+    if let Some(cb) = power_cb {
+        cb();
     }
     NO_ERROR
 }
@@ -183,8 +191,8 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         *guard = Some(ServiceContext {
             status_handle: handle,
             shutdown: Arc::clone(&shutdown),
-            suspend_cb: Box::new(|| {}),
-            resume_cb: Box::new(|| {}),
+            suspend_cb: Arc::new(|| {}),
+            resume_cb: Arc::new(|| {}),
         });
     }
 
@@ -248,6 +256,27 @@ pub fn run_windows_service(run_fn: RunFn) -> anyhow::Result<()> {
         return Err(anyhow::anyhow!("StartServiceCtrlDispatcherW failed: {}", err));
     }
     Ok(())
+}
+
+/// Registers suspend/resume callbacks for SCM `SERVICE_CONTROL_POWEREVENT`.
+#[cfg(windows)]
+pub fn register_power_callbacks(
+    suspend: Box<dyn Fn() + Send + Sync>,
+    resume: Box<dyn Fn() + Send + Sync>,
+) {
+    let mut guard = ctx().lock().expect("service ctx poisoned");
+    if let Some(sc) = guard.as_mut() {
+        sc.suspend_cb = Arc::from(suspend);
+        sc.resume_cb = Arc::from(resume);
+    }
+}
+
+/// Non-Windows builds have no SCM; power callbacks are no-ops.
+#[cfg(not(windows))]
+pub fn register_power_callbacks(
+    _suspend: Box<dyn Fn() + Send + Sync>,
+    _resume: Box<dyn Fn() + Send + Sync>,
+) {
 }
 
 /// Non-Windows builds have no SCM; the caller should fall back to console mode.

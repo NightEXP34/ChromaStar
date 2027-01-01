@@ -214,6 +214,7 @@ mod win {
         fn GetSystemPowerStatus(status: *mut SYSTEM_POWER_STATUS) -> i32;
         fn LocalFree(hmem: *mut c_void) -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
         fn GetFirmwareEnvironmentVariableW(
             name: *const u16,
             guid: *const u16,
@@ -231,7 +232,7 @@ mod win {
     #[link(name = "advapi32")]
     extern "system" {
         fn OpenProcessToken(handle: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
-        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut i64) -> i32;
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut Luid) -> i32;
         fn AdjustTokenPrivileges(
             token: *mut c_void,
             disable_all: i32,
@@ -280,9 +281,16 @@ mod win {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
     struct TOKEN_PRIVILEGES {
         count: u32,
-        luid: i64,
+        luid: Luid,
         attributes: u32,
     }
 
@@ -293,16 +301,18 @@ mod win {
                 return;
             }
             let name: Vec<u16> = "SeSystemEnvironmentPrivilege".encode_utf16().chain([0]).collect();
-            let mut luid: i64 = 0;
-            if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) == 0 {
-                return;
-            }
-            let tp = TOKEN_PRIVILEGES {
-                count: 1,
-                luid,
-                attributes: 2,
+            let mut luid = Luid {
+                low_part: 0,
+                high_part: 0,
             };
-            AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), 0);
+            if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) != 0 {
+                let tp = TOKEN_PRIVILEGES {
+                    count: 1,
+                    luid,
+                    attributes: 2,
+                };
+                AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), 0);
+            }
             CloseHandle(token);
         }
     }
@@ -347,24 +357,24 @@ mod win {
         enable_se_system_environment();
         let name = wide(&spec.variable_name);
         let guid = wide(&spec.guid);
-        let size = unsafe {
-            GetFirmwareEnvironmentVariableW(name.as_ptr(), guid.as_ptr(), std::ptr::null_mut(), 0)
-        };
-        if size == 0 {
-            return Err(HalError::DeviceNotFound("Setup variable size query failed".into()));
-        }
-        let mut buf = vec![0u8; size as usize];
+        let cap = (spec.expected_size as usize).max(4096);
+        let mut buf = vec![0u8; cap];
         let read = unsafe {
             GetFirmwareEnvironmentVariableW(
                 name.as_ptr(),
                 guid.as_ptr(),
                 buf.as_mut_ptr() as *mut c_void,
-                size,
+                cap as u32,
             )
         };
         if read == 0 {
-            return Err(HalError::DeviceNotFound("Setup variable read failed".into()));
+            let err = unsafe { GetLastError() };
+            return Err(HalError::DeviceNotFound(format!(
+                "Setup variable read failed (err {})",
+                err
+            )));
         }
+        buf.truncate(read as usize);
         Ok(buf)
     }
 
@@ -391,7 +401,11 @@ mod win {
             )
         };
         if ok == 0 {
-            return Err(HalError::NvramValidation("SetFirmwareEnvironmentVariableW failed".into()));
+            let err = unsafe { GetLastError() };
+            return Err(HalError::NvramValidation(format!(
+                "SetFirmwareEnvironmentVariableW failed (err {})",
+                err
+            )));
         }
         let read_back = read_uefi_setup_variable(spec)?;
         if read_back != patched {

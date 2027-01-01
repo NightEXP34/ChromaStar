@@ -346,7 +346,7 @@ fn run() -> Result<()> {
         | Command::Curve { .. }
         | Command::Snapshot { .. }
         | Command::Power { .. } => {
-            unreachable!("service-only subcommands handled by run_service")
+            bail!("this subcommand requires chromastar-svc (omit --direct and --mock)")
         }
         Command::BoardInfo => {
             if cli.json {

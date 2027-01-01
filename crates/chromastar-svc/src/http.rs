@@ -300,13 +300,13 @@ fn route<T: AcpiBridgeTransport + 'static>(
             let name = body.get("profile").and_then(|v| v.as_str()).unwrap_or("");
             let profile = match name {
                 "silent" => PowerProfile::Silent,
-                "powersave" => PowerProfile::PowerSaving,
+                "powersave" | "powersaving" => PowerProfile::PowerSaving,
                 "performance" => PowerProfile::Performance,
                 "balanced" => PowerProfile::Balanced,
                 _ => {
                     return (
                         "400 Bad Request",
-                        err_json("profile must be silent|powersave|performance|balanced"),
+                        err_json("profile must be silent|powersave|powersaving|performance|balanced"),
                     )
                 }
             };
@@ -363,6 +363,10 @@ fn route<T: AcpiBridgeTransport + 'static>(
         }
         ("DELETE", "/api/fan/curve") => match engine.clear_fan_curve() {
             Ok(()) => ("200 OK", r#"{"ok":true}"#.into()),
+            Err(e) => ("500 Internal Server Error", err_json(&e.to_string())),
+        },
+        ("POST", "/api/fan/auto") => match engine.clear_fan_curve() {
+            Ok(()) => ("200 OK", r#"{"ok":true,"mode":"auto"}"#.into()),
             Err(e) => ("500 Internal Server Error", err_json(&e.to_string())),
         },
         ("POST", "/api/charger") => {
@@ -508,6 +512,16 @@ fn route<T: AcpiBridgeTransport + 'static>(
             Ok(list) => ("200 OK", json(&list)),
             Err(e) => ("500 Internal Server Error", err_json(&e.to_string())),
         },
+        ("POST", "/api/fancurves") => {
+            let curve: FanCurve = match serde_json::from_value(body.clone()) {
+                Ok(c) => c,
+                Err(e) => return ("400 Bad Request", err_json(&e.to_string())),
+            };
+            match engine.save_curve(curve) {
+                Ok(list) => ("200 OK", format!(r#"{{"ok":true,"curves":{}}}"#, json(&list))),
+                Err(e) => ("500 Internal Server Error", err_json(&e.to_string())),
+            }
+        }
         ("GET", "/api/fancurves/load") | ("POST", "/api/fancurves/load") => {
             let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
             if name.is_empty() {
@@ -603,10 +617,7 @@ fn route<T: AcpiBridgeTransport + 'static>(
                 Err(e) => ("500 Internal Server Error", err_json(&e.to_string())),
             }
         }
-        ("GET", "/api/mux/status") => match engine.mux_nvram_status() {
-            Ok(s) => ("200 OK", json(&s)),
-            Err(e) => ("500 Internal Server Error", err_json(&e.to_string())),
-        },
+        ("GET", "/api/mux/status") => ("200 OK", json(&engine.mux_nvram_status())),
         ("POST", "/api/mux/nvram") => {
             let name = body.get("mode").and_then(|v| v.as_str()).unwrap_or("");
             let mode = match name {

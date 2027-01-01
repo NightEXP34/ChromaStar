@@ -100,8 +100,8 @@ pub fn build_app_settings_write_in(
     offset: u16,
     data: &[u8],
 ) -> Result<[u8; APP_SETTINGS_WRITE_SIZE], HalError> {
-    let total = ((page as usize) << 8) + offset as usize + data.len();
-    if total > APP_SETTINGS_SIZE {
+    let start = ((page as usize) << 8) + offset as usize;
+    if start + data.len() > APP_SETTINGS_SIZE {
         return Err(HalError::InvalidArgument(format!(
             "app settings write out of bounds: page {} offset {} len {} (limit {})",
             page,
@@ -112,7 +112,7 @@ pub fn build_app_settings_write_in(
     }
     let mut buf = [0u8; APP_SETTINGS_WRITE_SIZE];
     buf[0..4].copy_from_slice(&1u32.to_le_bytes());
-    buf[4..6].copy_from_slice(&offset.to_le_bytes());
+    buf[4..6].copy_from_slice(&(start as u16).to_le_bytes());
     buf[6..8].copy_from_slice(&(data.len() as u16).to_le_bytes());
     buf[8..8 + data.len()].copy_from_slice(data);
     Ok(buf)
@@ -235,6 +235,15 @@ mod tests {
         assert_eq!(u16::from_le_bytes(buf[6..8].try_into().unwrap()), 16);
         assert_eq!(&buf[8..24], &data);
         assert!(buf[24..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn app_settings_write_page_offset_encoding() {
+        let data = [1u8, 2, 3];
+        let buf = build_app_settings_write_in(1, 0x24, &data).unwrap();
+        assert_eq!(u16::from_le_bytes(buf[4..6].try_into().unwrap()), 0x0124);
+        assert_eq!(u16::from_le_bytes(buf[6..8].try_into().unwrap()), 3);
+        assert_eq!(&buf[8..11], &data);
     }
 
     #[test]

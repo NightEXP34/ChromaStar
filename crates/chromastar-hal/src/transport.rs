@@ -20,7 +20,7 @@ impl<T: AcpiBridgeTransport + ?Sized> AcpiBridgeTransport for Box<T> {
 }
 
 fn settings_bounds(page: u16, offset: u16, len: usize) -> Result<(), HalError> {
-    let total = (page as usize) << 8 | offset as usize;
+    let total = ((page as usize) << 8) + offset as usize;
     if total + len > APP_SETTINGS_SIZE {
         return Err(HalError::InvalidArgument(format!(
             "app settings access out of bounds: page {} offset {} len {}",
@@ -93,13 +93,13 @@ impl AcpiBridgeTransport for MockTransport {
 
     fn read_app_settings(&mut self, page: u16, offset: u16, len: usize) -> Result<Vec<u8>, HalError> {
         settings_bounds(page, offset, len)?;
-        let start = (page as usize) << 8 | offset as usize;
+        let start = ((page as usize) << 8) + offset as usize;
         Ok(self.app_settings[start..start + len].to_vec())
     }
 
     fn write_app_settings(&mut self, page: u16, offset: u16, data: &[u8]) -> Result<(), HalError> {
         settings_bounds(page, offset, data.len())?;
-        let start = (page as usize) << 8 | offset as usize;
+        let start = ((page as usize) << 8) + offset as usize;
         self.app_settings[start..start + data.len()].copy_from_slice(data);
         Ok(())
     }

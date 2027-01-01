@@ -108,6 +108,7 @@ Emit "--- UEFI Setup variable probe (read-only) ---"
 try {
     Add-Type -TypeDefinition @'
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 public static class NvramProbe
@@ -116,24 +117,34 @@ public static class NvramProbe
     public static extern uint GetFirmwareEnvironmentVariableW(
         string name, string guid, IntPtr buffer, uint size);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr handle);
+
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool OpenProcessToken(
         IntPtr processHandle, uint access, out IntPtr token);
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool LookupPrivilegeValueW(
-        string systemName, string privilegeName, out long luid);
+        string systemName, string privilegeName, out LUID luid);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     public static extern bool AdjustTokenPrivileges(
         IntPtr tokenHandle, bool disableAll, ref TOKEN_PRIVILEGES newState,
         uint bufLen, IntPtr prevState, uint prevLen);
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LUID
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
     public struct TOKEN_PRIVILEGES
     {
         public uint Count;
-        public long Luid;
+        public LUID Luid;
         public uint Attributes;
     }
 
@@ -142,36 +153,41 @@ public static class NvramProbe
         IntPtr token;
         if (!OpenProcessToken(Process.GetCurrentProcess().Handle, 0x0028, out token))
             return false;
-        long luid;
-        if (!LookupPrivilegeValueW(null, "SeSystemEnvironmentPrivilege", out luid))
-            return false;
-        TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
-        tp.Count = 1;
-        tp.Luid = luid;
-        tp.Attributes = 2; // SE_PRIVILEGE_ENABLED
-        return AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, 0);
+        try
+        {
+            LUID luid;
+            if (!LookupPrivilegeValueW(null, "SeSystemEnvironmentPrivilege", out luid))
+                return false;
+            TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+            tp.Count = 1;
+            tp.Luid = luid;
+            tp.Attributes = 2; // SE_PRIVILEGE_ENABLED
+            return AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, 0);
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
     }
 }
 '@
     [NvramProbe]::EnableSeSystemEnvironmentPrivilege() | Out-Null
-    $setupGuid = '{F2A762B2-FC77-4EB3-A678-2EFFB741F652}'
-    $size = [NvramProbe]::GetFirmwareEnvironmentVariableW('Setup', $setupGuid, [IntPtr]::Zero, 0)
-    if ($size -eq 0) {
-        Emit ("GetFirmwareEnvironmentVariableW size query failed (err " + [Runtime.InteropServices.Marshal]::GetLastWin32Error() + "). Elevation may be required.")
-    } else {
-        Emit ("Setup variable byte length: " + $size + " (expect 1204)")
-        $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
-        try {
-            $read = [NvramProbe]::GetFirmwareEnvironmentVariableW('Setup', $setupGuid, $buf, $size)
-            if ($read -eq 0) {
-                Emit ("Read failed (err " + [Runtime.InteropServices.Marshal]::GetLastWin32Error() + ").")
-            } else {
+    $setupGuid = '{a04a27f4-df00-4d42-b552-39511302113d}'
+    $cap = 4096
+    $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal($cap)
+    try {
+        $read = [NvramProbe]::GetFirmwareEnvironmentVariableW('Setup', $setupGuid, $buf, [uint32]$cap)
+        if ($read -eq 0) {
+            Emit ("Setup variable read failed (err " + [Runtime.InteropServices.Marshal]::GetLastWin32Error() + "). Elevation may be required.")
+        } else {
+            Emit ("Setup variable byte length: " + $read + " (expect 1204)")
+            if ($read -gt 430) {
                 $b430 = [Runtime.InteropServices.Marshal]::ReadByte($buf, 430)
                 Emit ("Byte at offset 430: 0x{0:X2} (0x03=MSHybrid, 0x02=dGPU)" -f $b430)
             }
-        } finally {
-            [Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
         }
+    } finally {
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
     }
 } catch {
     Emit ("UEFI probe failed: " + $_.Exception.Message)

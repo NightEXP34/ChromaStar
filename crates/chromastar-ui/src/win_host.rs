@@ -12,6 +12,7 @@ mod native {
     const WM_TRAYICON: u32 = 0x8001;
     const WM_DESTROY: u32 = 0x0002;
     const WM_COMMAND: u32 = 0x0111;
+    const WM_TIMER: u32 = 0x0113;
     const WM_LBUTTONUP: usize = 0x0202;
     const WM_RBUTTONUP: usize = 0x0205;
     const WM_USER_TRAY_CLICK: u32 = 0x8002;
@@ -19,10 +20,14 @@ mod native {
     const NIM_MODIFY: u32 = 1;
     const NIM_DELETE: u32 = 2;
     const NIF_MESSAGE: u32 = 1;
+    const NIF_ICON: u32 = 2;
     const NIF_TIP: u32 = 4;
     const MF_STRING: u32 = 0;
     const MF_SEPARATOR: u32 = 0x0800;
     const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const IDI_APPLICATION: *const u16 = 32512usize as *const u16;
+    const POLL_TIMER_ID: usize = 1;
+    const POLL_INTERVAL_MS: u32 = 5000;
 
     const ID_TOGGLE: u32 = 101;
     const ID_SILENT: u32 = 102;
@@ -72,6 +77,14 @@ mod native {
         fn GetMessageW(msg: *mut WinMsg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
         fn TranslateMessage(msg: *const WinMsg) -> i32;
         fn DispatchMessageW(msg: *const WinMsg) -> isize;
+        fn LoadIconW(instance: *mut c_void, icon_name: *const u16) -> *mut c_void;
+        fn SetTimer(
+            hwnd: *mut c_void,
+            id_event: usize,
+            elapse_ms: u32,
+            timer_func: *const c_void,
+        ) -> usize;
+        fn KillTimer(hwnd: *mut c_void, id_event: usize) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -144,7 +157,31 @@ mod native {
             format!("http://{}/", self.service)
         }
 
+        fn resolve_edge_exe() -> String {
+            for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+                if let Ok(root) = std::env::var(var) {
+                    let candidate = format!(r"{}\Microsoft\Edge\Application\msedge.exe", root);
+                    if std::path::Path::new(&candidate).exists() {
+                        return candidate;
+                    }
+                }
+            }
+            "msedge.exe".to_string()
+        }
+
+        fn sync_edge_state(&mut self) {
+            if let Some(child) = self.edge.0.as_mut() {
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    self.edge.0 = None;
+                    self.controller.window = WindowLifecycle::DestroyedIdle;
+                }
+            } else if self.controller.window == WindowLifecycle::OpenActive {
+                self.controller.window = WindowLifecycle::DestroyedIdle;
+            }
+        }
+
         fn open_edge(&mut self) {
+            self.sync_edge_state();
             if self.edge.0.is_some() {
                 return;
             }
@@ -152,7 +189,8 @@ mod native {
                 .map(|d| format!("{}\\ChromaStar\\WebViewProfile", d))
                 .unwrap_or_else(|_| ".".to_string());
             let url = self.app_url();
-            match std::process::Command::new("msedge.exe")
+            let edge = Self::resolve_edge_exe();
+            match std::process::Command::new(&edge)
                 .args([
                     format!("--app={}", url),
                     "--window-size=1180,780".to_string(),
@@ -161,7 +199,7 @@ mod native {
                 .spawn()
             {
                 Ok(child) => self.edge.0 = Some(child),
-                Err(e) => eprintln!("failed to spawn msedge.exe: {}", e),
+                Err(e) => eprintln!("failed to spawn {}: {}", edge, e),
             }
         }
 
@@ -169,13 +207,56 @@ mod native {
             self.edge.0 = None;
         }
 
+        fn refresh_status(&mut self) {
+            let Ok(body) = crate::tray_state::service_get(&self.service, "/api/status") else {
+                return;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+                return;
+            };
+            if let Some(t) = val.get("last_telemetry") {
+                if let Some(cpu) = t.get("cpu") {
+                    if let Some(temp) = cpu.get("temp_c").and_then(|v| v.as_u64()) {
+                        self.controller.last_cpu_temp = Some(temp.min(255) as u8);
+                    }
+                    if let Some(rpm) = cpu.get("rpm").and_then(|v| v.as_u64()) {
+                        self.controller.last_cpu_rpm = Some(rpm.min(u16::MAX as u64) as u16);
+                    }
+                }
+                if let Some(gpu) = t.get("gpu1") {
+                    if let Some(temp) = gpu.get("temp_c").and_then(|v| v.as_u64()) {
+                        self.controller.last_gpu_temp = Some(temp.min(255) as u8);
+                    }
+                }
+            }
+            if let Some(p) = val.get("power_profile").and_then(|v| v.as_str()) {
+                use chromastar_hal::ec::PowerProfile;
+                self.controller.last_profile = match p {
+                    "Silent" => Some(PowerProfile::Silent),
+                    "PowerSaving" => Some(PowerProfile::PowerSaving),
+                    "Balanced" => Some(PowerProfile::Balanced),
+                    "Performance" => Some(PowerProfile::Performance),
+                    _ => self.controller.last_profile,
+                };
+            }
+        }
+
         fn apply_action(&mut self, action: TrayAction) {
             match action {
-                TrayAction::OpenWindow | TrayAction::ToggleWindow => {
-                    let before = self.controller.window;
+                TrayAction::OpenWindow => {
+                    self.sync_edge_state();
                     self.controller.handle_action(action);
-                    if self.controller.window == WindowLifecycle::OpenActive && before != WindowLifecycle::OpenActive {
+                    if self.controller.window == WindowLifecycle::OpenActive {
                         self.open_edge();
+                    }
+                }
+                TrayAction::ToggleWindow => {
+                    self.sync_edge_state();
+                    self.controller.handle_action(action);
+                    if self.controller.window == WindowLifecycle::OpenActive {
+                        self.open_edge();
+                    } else {
+                        self.close_edge();
                     }
                 }
                 TrayAction::CloseToTray => {
@@ -192,7 +273,11 @@ mod native {
                 }
                 TrayAction::RestoreFanAuto => {
                     self.controller.handle_action(action);
-                    let _ = crate::tray_state::service_post(&self.service, "/api/fan/auto", "{}");
+                    let _ = crate::tray_state::service_post(
+                        &self.service,
+                        "/api/fan/mode",
+                        r#"{"mode":"auto"}"#,
+                    );
                 }
                 TrayAction::Quit => {}
             }
@@ -249,9 +334,9 @@ mod native {
                     cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
                     hwnd,
                     u_id: 1,
-                    u_flags: NIF_MESSAGE | NIF_TIP,
+                    u_flags: NIF_MESSAGE | NIF_TIP | NIF_ICON,
                     u_callback_message: WM_TRAYICON,
-                    h_icon: std::ptr::null_mut(),
+                    h_icon: LoadIconW(std::ptr::null_mut(), IDI_APPLICATION),
                     sz_tip: [0; 128],
                 };
                 let tip = wide(&self.controller.format_tooltip());
@@ -259,6 +344,7 @@ mod native {
                     *slot = *ch;
                 }
                 Shell_NotifyIconW(NIM_ADD, &nid);
+                SetTimer(hwnd, POLL_TIMER_ID, POLL_INTERVAL_MS, std::ptr::null());
 
                 if !start_minimized {
                     self.apply_action(TrayAction::OpenWindow);
@@ -271,6 +357,13 @@ mod native {
                         break;
                     }
                     match msg.message {
+                        WM_TIMER => {
+                            if msg.wparam == POLL_TIMER_ID {
+                                self.sync_edge_state();
+                                self.refresh_status();
+                                update_tip(&mut nid, &self.controller);
+                            }
+                        }
                         WM_USER_TRAY_CLICK => {
                             if msg.wparam == WM_RBUTTONUP {
                                 self.show_menu(hwnd);
@@ -296,19 +389,25 @@ mod native {
                                 self.apply_action(action);
                                 update_tip(&mut nid, &self.controller);
                                 if quit {
+                                    KillTimer(hwnd, POLL_TIMER_ID);
                                     Shell_NotifyIconW(NIM_DELETE, &nid);
                                     DestroyWindow(hwnd);
                                     break;
                                 }
                             }
                         }
-                        WM_DESTROY => break,
+                        WM_DESTROY => {
+                            KillTimer(hwnd, POLL_TIMER_ID);
+                            Shell_NotifyIconW(NIM_DELETE, &nid);
+                            break;
+                        }
                         _ => {
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
                     }
                 }
+                KillTimer(hwnd, POLL_TIMER_ID);
             }
             Ok(())
         }
@@ -318,7 +417,7 @@ mod native {
         use chromastar_hal::ec::PowerProfile;
         match p {
             PowerProfile::Silent => "silent",
-            PowerProfile::PowerSaving => "powersaving",
+            PowerProfile::PowerSaving => "powersave",
             PowerProfile::Balanced => "balanced",
             PowerProfile::Performance => "performance",
         }

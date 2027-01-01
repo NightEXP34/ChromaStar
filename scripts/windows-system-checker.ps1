@@ -99,7 +99,7 @@ Invoke-Check 'env_and_binaries' 'Environment and binaries' {
     if (-not (Test-Path $SvcPath)) { $missing += 'chromastar-svc.exe' }
     if (-not (Test-Path $BoardPath)) { $missing += 'boards\evol-p15.json' }
     if ($missing.Count -gt 0) {
-        return @{ status = 'FAIL'; detail = "$detail; missing: $($missing -join ', ')" }
+        return @{ status = 'FAIL'; detail = "$detail; missing: $($missing -join ', '). Build with 'cargo build --release --workspace' (or download a release build). For zero-dependency hardware verification without Rust, run .\verify-evol-p15.bat" }
     }
     return @{ status = 'PASS'; detail = $detail; data = @{ admin = $IsAdmin; os = $os.Caption } }
 }
@@ -143,20 +143,40 @@ using System.Runtime.InteropServices;
 
 public static class ChromaStarCM
 {
-    [DllImport("cfgmgr32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [DllImport("cfgmgr32.dll")]
+    public static extern int CM_Get_Device_Interface_List_SizeW(
+        ref uint len, ref Guid interfaceClass, IntPtr deviceInterface, uint flags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
     public static extern int CM_Get_Device_Interface_ListW(
-        string interfaceKey, string deviceKey, char[] buffer, uint bufferLen, uint flags);
+        ref Guid interfaceClass, IntPtr deviceInterface, IntPtr buffer, uint bufferLen, uint flags);
+
+    public static string FindInterface(string guidString)
+    {
+        Guid guid = new Guid(guidString);
+        uint len = 0;
+        int rc = CM_Get_Device_Interface_List_SizeW(ref len, ref guid, IntPtr.Zero, 0);
+        if (rc != 0 || len == 0) return null;
+        IntPtr buf = Marshal.AllocHGlobal((int)len * 2);
+        try
+        {
+            rc = CM_Get_Device_Interface_ListW(ref guid, IntPtr.Zero, buf, len, 0);
+            if (rc != 0) return null;
+            return Marshal.PtrToStringUni(buf);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
 }
 '@
     }
     $guid = '{86994c74-ad43-4812-b7e7-0c420b5c5fd7}'
-    $buf = New-Object char[] 512
-    $res = [ChromaStarCM]::CM_Get_Device_Interface_ListW($guid, $null, $buf, 512, 0)
-    if ($res -ne 0) {
-        return @{ status = 'WARN'; detail = "Device $($dev.InstanceId) OK, service running, but interface $guid not listed (CM_Get_Device_Interface_ListW returned $res)" }
+    $iface = [ChromaStarCM]::FindInterface($guid)
+    if ([string]::IsNullOrEmpty($iface)) {
+        return @{ status = 'WARN'; detail = "Device $($dev.InstanceId) OK, service running, but interface $guid not listed" }
     }
-    $joined = -join $buf
-    $iface = $joined.Substring(0, $joined.IndexOf([char]0))
     return @{ status = 'PASS'; detail = "ACPI\CLV0001 device present, AcpiBridge running, interface $guid found: $iface" }
 }
 
@@ -335,6 +355,7 @@ Invoke-Check 'uefi_nvram_setup_readonly' 'UEFI NVRAM Setup variable (read-only)'
     if (-not ('ChromaStarNvram' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 public static class ChromaStarNvram
@@ -343,24 +364,34 @@ public static class ChromaStarNvram
     public static extern uint GetFirmwareEnvironmentVariableW(
         string name, string guid, IntPtr buffer, uint size);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr handle);
+
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool OpenProcessToken(
         IntPtr processHandle, uint access, out IntPtr token);
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool LookupPrivilegeValueW(
-        string systemName, string privilegeName, out long luid);
+        string systemName, string privilegeName, out LUID luid);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     public static extern bool AdjustTokenPrivileges(
         IntPtr tokenHandle, bool disableAll, ref TOKEN_PRIVILEGES newState,
         uint bufLen, IntPtr prevState, uint prevLen);
 
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LUID
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
     public struct TOKEN_PRIVILEGES
     {
         public uint Count;
-        public long Luid;
+        public LUID Luid;
         public uint Attributes;
     }
 
@@ -369,38 +400,41 @@ public static class ChromaStarNvram
         IntPtr token;
         if (!OpenProcessToken(Process.GetCurrentProcess().Handle, 0x0028, out token))
             return false;
-        long luid;
-        if (!LookupPrivilegeValueW(null, "SeSystemEnvironmentPrivilege", out luid))
-            return false;
-        TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
-        tp.Count = 1;
-        tp.Luid = luid;
-        tp.Attributes = 2;
-        return AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, 0);
+        try
+        {
+            LUID luid;
+            if (!LookupPrivilegeValueW(null, "SeSystemEnvironmentPrivilege", out luid))
+                return false;
+            TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+            tp.Count = 1;
+            tp.Luid = luid;
+            tp.Attributes = 2;
+            return AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, 0);
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
     }
 }
 '@
     }
     [ChromaStarNvram]::EnableSeSystemEnvironmentPrivilege() | Out-Null
     $setupGuid = '{a04a27f4-df00-4d42-b552-39511302113d}'
-    $size = [ChromaStarNvram]::GetFirmwareEnvironmentVariableW('Setup', $setupGuid, [IntPtr]::Zero, 0)
-    if ($size -eq 0) {
-        $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        return @{ status = 'WARN'; detail = "GetFirmwareEnvironmentVariableW size query failed (err $err)" }
-    }
-    $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
+    $cap = 4096
+    $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal($cap)
     try {
-        $read = [ChromaStarNvram]::GetFirmwareEnvironmentVariableW('Setup', $setupGuid, $buf, $size)
+        $read = [ChromaStarNvram]::GetFirmwareEnvironmentVariableW('Setup', $setupGuid, $buf, [uint32]$cap)
         if ($read -eq 0) {
             $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
             return @{ status = 'WARN'; detail = "Setup variable read failed (err $err)" }
         }
         $b430 = [Runtime.InteropServices.Marshal]::ReadByte($buf, 430)
-        $detail = "Setup length $size (expect 1204), offset 430 = 0x{0:X2} (0x03=MSHybrid, 0x02=dGPU)" -f $b430
-        if ($size -ne 1204) {
+        $detail = "Setup length $read (expect 1204), offset 430 = 0x{0:X2} (0x03=MSHybrid, 0x02=dGPU)" -f $b430
+        if ($read -ne 1204) {
             return @{ status = 'WARN'; detail = "$detail; length mismatch" }
         }
-        return @{ status = 'PASS'; detail = $detail; data = @{ length = $size; offset430 = $b430 } }
+        return @{ status = 'PASS'; detail = $detail; data = @{ length = $read; offset430 = $b430 } }
     } finally {
         [Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
     }

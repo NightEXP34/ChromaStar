@@ -66,7 +66,6 @@ impl TrayController {
                 None
             }
             TrayAction::RestoreFanAuto => {
-                self.last_profile = None;
                 None
             }
             TrayAction::Quit => Some("quit"),

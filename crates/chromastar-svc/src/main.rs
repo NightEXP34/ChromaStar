@@ -13,7 +13,46 @@ use chromastar_hal::transport::{AcpiBridgeTransport, MockTransport};
 use chromastar_svc::engine::ServiceEngine;
 use chromastar_svc::http::{start_http_server_with_web, HttpServerHandle};
 use chromastar_svc::state::{default_data_dir, StateStore};
-use chromastar_svc::win_service::run_windows_service;
+use chromastar_svc::win_service::{register_power_callbacks, run_windows_service};
+
+#[cfg(windows)]
+static CONSOLE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+mod console_ctrl {
+    use super::CONSOLE_SHUTDOWN;
+    use std::sync::atomic::Ordering;
+
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
+        match ctrl_type {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT => {
+                CONSOLE_SHUTDOWN.store(true, Ordering::SeqCst);
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn install() {
+        CONSOLE_SHUTDOWN.store(false, Ordering::SeqCst);
+        unsafe {
+            SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "chromastar-svc", about = "ChromaStar EC service")]
@@ -99,6 +138,18 @@ fn run_console_inner(cli: Cli, service_shutdown: Option<Arc<AtomicBool>>) -> any
     let ec = ClevoEc::new(transport, profile, gate.clone());
     let engine = Arc::new(ServiceEngine::new(ec, store));
 
+    if service_shutdown.is_some() {
+        let eng_s = Arc::clone(&engine);
+        let eng_r = Arc::clone(&engine);
+        register_power_callbacks(
+            Box::new(move || eng_s.suspend()),
+            Box::new(move || eng_r.resume()),
+        );
+    } else {
+        #[cfg(windows)]
+        console_ctrl::install();
+    }
+
     if !cli.no_replay {
         for note in engine.replay_persisted_state() {
             println!("replay: {note}");
@@ -128,6 +179,10 @@ fn run_console_inner(cli: Cli, service_shutdown: Option<Arc<AtomicBool>>) -> any
             if flag.load(Ordering::SeqCst) {
                 break;
             }
+        }
+        #[cfg(windows)]
+        if service_shutdown.is_none() && CONSOLE_SHUTDOWN.load(Ordering::SeqCst) {
+            break;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
