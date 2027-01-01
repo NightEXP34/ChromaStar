@@ -46,6 +46,17 @@ if (-not $KeepOemService) {
     } else {
         Write-Warning "OEM service $OemServiceName not found; nothing to disable."
     }
+    # Remove known OEM Control Center / hotkey AppX packages (never touches AcpiBridge.sys).
+    $oemPackages = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match 'CLEVOCO\.FnhotkeysandOSD|ControlCenter30|FanSpeedSetting' }
+    foreach ($pkg in $oemPackages) {
+        try {
+            Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop
+            Write-Host "Removed OEM AppX: $($pkg.PackageFullName)"
+        } catch {
+            Write-Warning "Could not remove OEM AppX $($pkg.PackageFullName): $($_.Exception.Message)"
+        }
+    }
 } else {
     Write-Warning '-KeepOemService given: CCDCHUService left as-is. EC write conflicts are possible.'
 }
@@ -63,10 +74,15 @@ foreach ($exe in 'chromastar-svc.exe', 'chromastar-ui.exe', 'chromastar-cli.exe'
     }
     Copy-Item $src $InstallDir -Force
 }
-Copy-Item (Join-Path $SrcDir 'boards') $InstallDir -Recurse -Force
-Copy-Item (Join-Path $SrcDir 'web') $InstallDir -Recurse -Force
+foreach ($folder in 'boards', 'web') {
+    $dstFolder = Join-Path $InstallDir $folder
+    if (Test-Path $dstFolder) {
+        Remove-Item -Recurse -Force $dstFolder
+    }
+    Copy-Item (Join-Path $SrcDir $folder) $dstFolder -Recurse -Force
+}
 
-# Service registration.
+# Service registration (New-Service defaults to LocalSystem on PowerShell 5.1).
 $binPath = '"{0}\chromastar-svc.exe" --board "{0}\boards\evol-p15.json" --web-dir "{0}\web"' -f $InstallDir
 if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
     Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
@@ -75,8 +91,8 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 }
 New-Service -Name $ServiceName -BinaryPathName $binPath `
     -DisplayName 'ChromaStar Service' -Description 'ChromaStar EC control service' `
-    -StartupType Automatic -UserName 'LocalSystem'
-& sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/10000/""/0 | Out-Null
+    -StartupType Automatic
+& sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/10000 | Out-Null
 Start-Service -Name $ServiceName
 Write-Host "Service $ServiceName installed and started."
 
