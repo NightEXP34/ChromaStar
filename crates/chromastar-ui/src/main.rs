@@ -1,6 +1,20 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use clap::Parser;
 
 use chromastar_ui::{display, tray_state, win_host};
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "chromastar-ui", about = "ChromaStar tray + Edge WebView2 host")]
@@ -22,6 +36,19 @@ struct Cli {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        let wants_cli = std::env::args().skip(1).any(|a| {
+            matches!(
+                a.as_str(),
+                "--list-displays" | "--privacy-status" | "--smoke-test" | "--help" | "-h" | "--version" | "-V"
+            )
+        });
+        if wants_cli {
+            attach_parent_console();
+        }
+    }
+
     let cli = Cli::parse();
 
     if cli.list_displays {

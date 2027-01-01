@@ -6,6 +6,7 @@
 mod native {
     use std::ffi::c_void;
     use std::process::Child;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::tray_state::{TrayAction, TrayController, WindowLifecycle};
 
@@ -16,6 +17,7 @@ mod native {
     const WM_LBUTTONUP: usize = 0x0202;
     const WM_RBUTTONUP: usize = 0x0205;
     const WM_USER_TRAY_CLICK: u32 = 0x8002;
+    const WM_USER_READD_TRAY: u32 = 0x8003;
     const NIM_ADD: u32 = 0;
     const NIM_MODIFY: u32 = 1;
     const NIM_DELETE: u32 = 2;
@@ -28,6 +30,8 @@ mod native {
     const IDI_APPLICATION: *const u16 = 32512usize as *const u16;
     const POLL_TIMER_ID: usize = 1;
     const POLL_INTERVAL_MS: u32 = 5000;
+
+    static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
     const ID_TOGGLE: u32 = 101;
     const ID_SILENT: u32 = 102;
@@ -43,8 +47,10 @@ mod native {
         y: i32,
     }
 
+    /// Exact Vista+ `NOTIFYICONDATAW` layout (976 bytes on x64).
+    /// Windows `Shell_NotifyIconW` strictly rejects unknown `cbSize` values.
     #[repr(C)]
-    struct NotifyIconDataW {
+    pub(super) struct NotifyIconDataW {
         cb_size: u32,
         hwnd: *mut c_void,
         u_id: u32,
@@ -52,6 +58,14 @@ mod native {
         u_callback_message: u32,
         h_icon: *mut c_void,
         sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: [u8; 16],
+        h_balloon_icon: *mut c_void,
     }
 
     #[link(name = "user32")]
@@ -78,6 +92,17 @@ mod native {
         fn TranslateMessage(msg: *const WinMsg) -> i32;
         fn DispatchMessageW(msg: *const WinMsg) -> isize;
         fn LoadIconW(instance: *mut c_void, icon_name: *const u16) -> *mut c_void;
+        fn RegisterWindowMessageW(msg_name: *const u16) -> u32;
+        fn CreateIconFromResourceEx(
+            presbits: *const u8,
+            dw_res_size: u32,
+            f_icon: i32,
+            dw_ver: u32,
+            cx_desired: i32,
+            cy_desired: i32,
+            flags: u32,
+        ) -> *mut c_void;
+        fn DestroyIcon(h_icon: *mut c_void) -> i32;
         fn SetTimer(
             hwnd: *mut c_void,
             id_event: usize,
@@ -329,6 +354,8 @@ mod native {
                     h_icon_sm: std::ptr::null_mut(),
                 };
                 RegisterClassExW(&cls);
+                TASKBAR_CREATED_MSG
+                    .store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
                 let hwnd = CreateWindowExW(
                     0, class_name.as_ptr(), wide("ChromaStar Tray").as_ptr(), 0,
                     0, 0, 0, 0,
@@ -337,20 +364,29 @@ mod native {
                 if hwnd.is_null() {
                     anyhow::bail!("CreateWindowExW failed");
                 }
-                let mut nid = NotifyIconDataW {
-                    cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
-                    hwnd,
-                    u_id: 1,
-                    u_flags: NIF_MESSAGE | NIF_TIP | NIF_ICON,
-                    u_callback_message: WM_TRAYICON,
-                    h_icon: LoadIconW(std::ptr::null_mut(), IDI_APPLICATION),
-                    sz_tip: [0; 128],
+                let custom_icon = create_star_icon();
+                let h_icon = if !custom_icon.is_null() {
+                    custom_icon
+                } else {
+                    LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
                 };
-                let tip = wide(&self.controller.format_tooltip());
-                for (slot, ch) in nid.sz_tip.iter_mut().zip(tip.iter()) {
-                    *slot = *ch;
+                self.refresh_status();
+                let mut nid: NotifyIconDataW = std::mem::zeroed();
+                nid.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+                nid.hwnd = hwnd;
+                nid.u_id = 1;
+                nid.u_flags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
+                nid.u_callback_message = WM_TRAYICON;
+                nid.h_icon = h_icon;
+                write_tip(&mut nid, &self.controller);
+                for attempt in 0..5 {
+                    if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                        break;
+                    }
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
                 }
-                Shell_NotifyIconW(NIM_ADD, &nid);
                 SetTimer(hwnd, POLL_TIMER_ID, POLL_INTERVAL_MS, std::ptr::null());
 
                 if !start_minimized {
@@ -364,6 +400,9 @@ mod native {
                         break;
                     }
                     match msg.message {
+                        WM_USER_READD_TRAY => {
+                            Shell_NotifyIconW(NIM_ADD, &nid);
+                        }
                         WM_TIMER => {
                             if msg.wparam == POLL_TIMER_ID {
                                 self.sync_edge_state();
@@ -415,6 +454,9 @@ mod native {
                     }
                 }
                 KillTimer(hwnd, POLL_TIMER_ID);
+                if !custom_icon.is_null() {
+                    DestroyIcon(custom_icon);
+                }
             }
             if let Some(mut b) = bridge.take() {
                 b.stop();
@@ -433,19 +475,140 @@ mod native {
         }
     }
 
-    fn update_tip(nid: &mut NotifyIconDataW, controller: &TrayController) {
+    fn write_tip(nid: &mut NotifyIconDataW, controller: &TrayController) {
+        nid.sz_tip = [0; 128];
         let tip = wide(&controller.format_tooltip());
         for (slot, ch) in nid.sz_tip.iter_mut().zip(tip.iter()) {
             *slot = *ch;
         }
+    }
+
+    fn update_tip(nid: &mut NotifyIconDataW, controller: &TrayController) {
+        write_tip(nid, controller);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, nid) };
     }
 
+    /// Generates a 32x32 RGBA ChromaStar star icon in memory as a DIB resource
+    /// so the tray icon needs no external `.ico` file.
+    fn create_star_icon() -> *mut c_void {
+        const SIZE: usize = 32;
+        let mut buf = Vec::with_capacity(40 + SIZE * SIZE * 4 + SIZE * (SIZE / 8));
+        // BITMAPINFOHEADER (40 bytes)
+        buf.extend_from_slice(&40u32.to_le_bytes());
+        buf.extend_from_slice(&(SIZE as i32).to_le_bytes());
+        buf.extend_from_slice(&((SIZE * 2) as i32).to_le_bytes()); // doubled for AND mask
+        buf.extend_from_slice(&1u16.to_le_bytes()); // planes
+        buf.extend_from_slice(&32u16.to_le_bytes()); // bpp
+        buf.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        buf.extend_from_slice(&0u32.to_le_bytes()); // size image
+        buf.extend_from_slice(&0i32.to_le_bytes()); // xppm
+        buf.extend_from_slice(&0i32.to_le_bytes()); // yppm
+        buf.extend_from_slice(&0u32.to_le_bytes()); // clr used
+        buf.extend_from_slice(&0u32.to_le_bytes()); // clr important
+
+        let cx = 15.5f32;
+        let cy = 15.5f32;
+        let outer = 11.2f32;
+        let inner = 4.6f32;
+
+        // Precompute 10 vertices of the 5-point star.
+        let mut verts = [(0.0f32, 0.0f32); 10];
+        for (i, v) in verts.iter_mut().enumerate() {
+            let angle = (i as f32 * 36.0 - 90.0).to_radians();
+            let r = if i % 2 == 0 { outer } else { inner };
+            *v = (cx + r * angle.cos(), cy + r * angle.sin());
+        }
+
+        let in_star = |px: f32, py: f32| -> bool {
+            let mut inside = false;
+            let mut j = verts.len() - 1;
+            for i in 0..verts.len() {
+                let (xi, yi) = verts[i];
+                let (xj, yj) = verts[j];
+                let intersect = ((yi > py) != (yj > py))
+                    && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+                if intersect {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            inside
+        };
+
+        // Bottom-up BGRA pixels.
+        for row in (0..SIZE).rev() {
+            for col in 0..SIZE {
+                // Rounded-square dark badge mask with soft corners.
+                let dx = (col as f32 - cx).abs();
+                let dy = (row as f32 - cy).abs();
+                let qx = (dx - 9.5).max(0.0);
+                let qy = (dy - 9.5).max(0.0);
+                let corner_dist = (qx * qx + qy * qy).sqrt();
+                let in_badge = corner_dist <= 5.5;
+                let on_border = in_badge && corner_dist >= 4.4;
+
+                if !in_badge {
+                    buf.extend_from_slice(&[0, 0, 0, 0]);
+                    continue;
+                }
+
+                // 4-sample check for smoother star edges.
+                let mut hits = 0u8;
+                for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                    if in_star(col as f32 + ox - 0.5, row as f32 + oy - 0.5) {
+                        hits += 1;
+                    }
+                }
+
+                let t = ((col as f32 + row as f32) / (2.0 * (SIZE - 1) as f32)).clamp(0.0, 1.0);
+                let sr = (0x45 as f32 + (0xC3 - 0x45) as f32 * t) as u8;
+                let sg = (0xD6 as f32 + (0x6B - 0xD6) as f32 * t) as u8;
+                let sb = (0xC8 as f32 + (0xFF - 0xC8) as f32 * t) as u8;
+
+                if hits > 0 {
+                    let frac = hits as f32 / 4.0;
+                    let r = (0x0F as f32 + (sr as f32 - 0x0F as f32) * frac) as u8;
+                    let g = (0x14 as f32 + (sg as f32 - 0x14 as f32) * frac) as u8;
+                    let b = (0x22 as f32 + (sb as f32 - 0x22 as f32) * frac) as u8;
+                    buf.extend_from_slice(&[b, g, r, 255]);
+                } else if on_border {
+                    buf.extend_from_slice(&[sb, sg, sr, 200]);
+                } else {
+                    buf.extend_from_slice(&[0x22, 0x14, 0x0F, 245]);
+                }
+            }
+        }
+
+        // Zero AND mask (alpha channel handles transparency).
+        buf.resize(buf.len() + SIZE * (SIZE / 8), 0);
+
+        unsafe {
+            CreateIconFromResourceEx(
+                buf.as_ptr(),
+                buf.len() as u32,
+                1,
+                0x0003_0000,
+                SIZE as i32,
+                SIZE as i32,
+                0,
+            )
+        }
+    }
+
     unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize {
+        let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
         if msg == WM_TRAYICON {
             PostMessageW(hwnd, WM_USER_TRAY_CLICK, lparam as usize, 0);
+        } else if taskbar_created != 0 && msg == taskbar_created {
+            PostMessageW(hwnd, WM_USER_READD_TRAY, 0, 0);
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    #[cfg(all(test, target_pointer_width = "64"))]
+    #[test]
+    fn notify_icon_data_size_matches_vista_x64() {
+        assert_eq!(std::mem::size_of::<NotifyIconDataW>(), 976);
     }
 }
 
