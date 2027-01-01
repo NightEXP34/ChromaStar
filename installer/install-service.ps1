@@ -96,13 +96,18 @@ New-Service -Name $ServiceName -BinaryPathName $binPath `
 Start-Service -Name $ServiceName
 Write-Host "Service $ServiceName installed and started."
 
-# UI logon task (runs unprivileged at interactive logon).
+# UI logon task (runs unprivileged at interactive logon, including on battery and with no timeout).
 $action = New-ScheduledTaskAction -Execute "$InstallDir\chromastar-ui.exe" `
     -Argument '--start-minimized'
 $trigger = New-ScheduledTaskTrigger -AtLogOn
 $principal = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Users' -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
-    -Principal $principal -Force | Out-Null
+    -Principal $principal -Settings $settings -Force | Out-Null
 Write-Host "Scheduled task $TaskName registered for interactive logon."
 
 Write-Host "ChromaStar installed to $InstallDir"
