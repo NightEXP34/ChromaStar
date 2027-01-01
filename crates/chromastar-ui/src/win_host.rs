@@ -19,7 +19,6 @@ mod native {
     const NIM_MODIFY: u32 = 1;
     const NIM_DELETE: u32 = 2;
     const NIF_MESSAGE: u32 = 1;
-    const NIF_ICON: u32 = 2;
     const NIF_TIP: u32 = 4;
     const MF_STRING: u32 = 0;
     const MF_SEPARATOR: u32 = 0x0800;
@@ -226,7 +225,7 @@ mod native {
                 let cls = WNDCLASSEXW {
                     cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
                     style: 0,
-                    lpfn_wnd_proc: wnd_proc as isize,
+                    lpfn_wnd_proc: wnd_proc as *const () as isize,
                     cb_cls_extra: 0,
                     cb_wnd_extra: 0,
                     h_instance: instance,
@@ -266,7 +265,7 @@ mod native {
                 }
 
                 loop {
-                    let mut msg: WinMsg = unsafe { std::mem::zeroed() };
+                    let mut msg: WinMsg = std::mem::zeroed();
                     let ret = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
                     if ret <= 0 {
                         break;

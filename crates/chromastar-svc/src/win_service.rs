@@ -109,6 +109,9 @@ struct ServiceContext {
 }
 
 #[cfg(windows)]
+unsafe impl Send for ServiceContext {}
+
+#[cfg(windows)]
 static SERVICE_CTX: OnceLock<Mutex<Option<ServiceContext>>> = OnceLock::new();
 
 #[cfg(windows)]
@@ -138,7 +141,7 @@ unsafe extern "system" fn service_handler(
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             sc.shutdown.store(true, Ordering::SeqCst);
-            let mut status = ServiceStatus {
+            let status = ServiceStatus {
                 dw_service_type: SERVICE_WIN32_OWN_PROCESS,
                 dw_current_state: SERVICE_STOP_PENDING,
                 dw_controls_accepted: SERVICE_ACCEPT_STOP
