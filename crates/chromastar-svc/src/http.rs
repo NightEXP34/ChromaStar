@@ -219,7 +219,8 @@ fn serve_static(stream: &mut TcpStream, dir: &Path, method: &str, path: &str) {
         respond(stream, "400 Bad Request", &err_json("invalid path"));
         return;
     }
-    let rel = if path == "/" { "index.html" } else { &path[1..] };
+    let clean = path.split('?').next().unwrap_or("/");
+    let rel = if clean == "/" { "index.html" } else { &clean[1..] };
     let file = dir.join(rel);
     match std::fs::read(&file) {
         Ok(data) => {
@@ -888,6 +889,10 @@ mod tests {
         assert!(status.starts_with("HTTP/1.1 200"), "{}", body);
 
         let (status, body) = get(addr, "/", false);
+        assert!(status.starts_with("HTTP/1.1 200"), "{}", body);
+        assert_eq!(body, "<html>hi</html>");
+
+        let (status, body) = get(addr, "/?ui=127.0.0.1:17421", false);
         assert!(status.starts_with("HTTP/1.1 200"), "{}", body);
         assert_eq!(body, "<html>hi</html>");
 

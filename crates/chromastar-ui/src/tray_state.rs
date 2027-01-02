@@ -110,31 +110,42 @@ fn profile_label(p: PowerProfile) -> &'static str {
 
 fn request(addr: &str, method: &str, path: &str, body: Option<&str>) -> anyhow::Result<String> {
     let mut stream = TcpStream::connect(addr)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
     let body = body.unwrap_or("");
-    let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nX-ChromaStar: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        method,
-        path,
-        addr,
-        body.len(),
-        body
-    );
-    if body.is_empty() {
-        req = format!(
+    let req = if body.is_empty() {
+        format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nX-ChromaStar: 1\r\nConnection: close\r\n\r\n",
             method, path, addr
-        );
-    }
+        )
+    } else {
+        format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nX-ChromaStar: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            method,
+            path,
+            addr,
+            body.len(),
+            body
+        )
+    };
     stream.write_all(req.as_bytes())?;
     let mut resp = String::new();
     stream.read_to_string(&mut resp)?;
-    let body = resp
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
-    Ok(body)
+    let (head, resp_body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    let code: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&code) {
+        let err_msg = serde_json::from_str::<serde_json::Value>(resp_body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| format!("HTTP {} on {} {}", code, method, path));
+        anyhow::bail!("{}", err_msg);
+    }
+    Ok(resp_body.to_string())
 }
 
 pub fn service_post(addr: &str, path: &str, body: &str) -> anyhow::Result<String> {
@@ -143,6 +154,10 @@ pub fn service_post(addr: &str, path: &str, body: &str) -> anyhow::Result<String
 
 pub fn service_get(addr: &str, path: &str) -> anyhow::Result<String> {
     request(addr, "GET", path, None)
+}
+
+pub fn service_delete(addr: &str, path: &str) -> anyhow::Result<String> {
+    request(addr, "DELETE", path, None)
 }
 
 #[cfg(test)]

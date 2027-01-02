@@ -5,10 +5,10 @@
 #[cfg(windows)]
 mod native {
     use std::ffi::c_void;
-    use std::process::Child;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::tray_state::{TrayAction, TrayController, WindowLifecycle};
+    use crate::win_panel;
 
     const WM_TRAYICON: u32 = 0x8001;
     const WM_DESTROY: u32 = 0x0002;
@@ -92,6 +92,7 @@ mod native {
         fn TranslateMessage(msg: *const WinMsg) -> i32;
         fn DispatchMessageW(msg: *const WinMsg) -> isize;
         fn LoadIconW(instance: *mut c_void, icon_name: *const u16) -> *mut c_void;
+        fn SetProcessDPIAware() -> i32;
         fn RegisterWindowMessageW(msg_name: *const u16) -> u32;
         fn CreateIconFromResourceEx(
             presbits: *const u8,
@@ -152,22 +153,9 @@ mod native {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    struct EdgeChild(Option<Child>);
-
-    impl Drop for EdgeChild {
-        fn drop(&mut self) {
-            if let Some(mut child) = self.0.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
-
     pub struct WinTrayHost {
         controller: TrayController,
         service: String,
-        ui_bridge_port: Option<u16>,
-        edge: EdgeChild,
     }
 
     impl WinTrayHost {
@@ -175,66 +163,7 @@ mod native {
             Self {
                 controller: TrayController::new(),
                 service: service.to_string(),
-                ui_bridge_port: None,
-                edge: EdgeChild(None),
             }
-        }
-
-        fn app_url(&self) -> String {
-            match self.ui_bridge_port {
-                Some(port) => format!("http://{}/?ui=127.0.0.1:{}", self.service, port),
-                None => format!("http://{}/", self.service),
-            }
-        }
-
-        fn resolve_edge_exe() -> String {
-            for var in ["ProgramFiles(x86)", "ProgramFiles"] {
-                if let Ok(root) = std::env::var(var) {
-                    let candidate = format!(r"{}\Microsoft\Edge\Application\msedge.exe", root);
-                    if std::path::Path::new(&candidate).exists() {
-                        return candidate;
-                    }
-                }
-            }
-            "msedge.exe".to_string()
-        }
-
-        fn sync_edge_state(&mut self) {
-            if let Some(child) = self.edge.0.as_mut() {
-                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                    self.edge.0 = None;
-                    self.controller.window = WindowLifecycle::DestroyedIdle;
-                }
-            } else if self.controller.window == WindowLifecycle::OpenActive {
-                self.controller.window = WindowLifecycle::DestroyedIdle;
-            }
-        }
-
-        fn open_edge(&mut self) {
-            self.sync_edge_state();
-            if self.edge.0.is_some() {
-                return;
-            }
-            let profile = std::env::var("LOCALAPPDATA")
-                .map(|d| format!("{}\\ChromaStar\\WebViewProfile", d))
-                .unwrap_or_else(|_| ".".to_string());
-            let url = self.app_url();
-            let edge = Self::resolve_edge_exe();
-            match std::process::Command::new(&edge)
-                .args([
-                    format!("--app={}", url),
-                    "--window-size=1180,780".to_string(),
-                    format!("--user-data-dir={}", profile),
-                ])
-                .spawn()
-            {
-                Ok(child) => self.edge.0 = Some(child),
-                Err(e) => eprintln!("failed to spawn {}: {}", edge, e),
-            }
-        }
-
-        fn close_edge(&mut self) {
-            self.edge.0 = None;
         }
 
         fn refresh_status(&mut self) {
@@ -274,24 +203,20 @@ mod native {
         fn apply_action(&mut self, action: TrayAction) {
             match action {
                 TrayAction::OpenWindow => {
-                    self.sync_edge_state();
                     self.controller.handle_action(action);
-                    if self.controller.window == WindowLifecycle::OpenActive {
-                        self.open_edge();
-                    }
+                    win_panel::show_panel();
                 }
                 TrayAction::ToggleWindow => {
-                    self.sync_edge_state();
-                    self.controller.handle_action(action);
-                    if self.controller.window == WindowLifecycle::OpenActive {
-                        self.open_edge();
+                    let visible = win_panel::toggle_panel();
+                    self.controller.window = if visible {
+                        WindowLifecycle::OpenActive
                     } else {
-                        self.close_edge();
-                    }
+                        WindowLifecycle::DestroyedIdle
+                    };
                 }
                 TrayAction::CloseToTray => {
                     self.controller.handle_action(action);
-                    self.close_edge();
+                    win_panel::hide_panel();
                 }
                 TrayAction::SetProfile(p) => {
                     self.controller.handle_action(action);
@@ -335,8 +260,8 @@ mod native {
 
         pub fn run(&mut self, start_minimized: bool) -> anyhow::Result<()> {
             let mut bridge = crate::ui_bridge::start_ui_bridge(17421).ok();
-            self.ui_bridge_port = bridge.as_ref().map(|b| b.addr().port());
             unsafe {
+                SetProcessDPIAware();
                 let instance = GetModuleHandleW(std::ptr::null());
                 let class_name = wide("ChromaStarTrayWindow");
                 let cls = WNDCLASSEXW {
@@ -370,6 +295,7 @@ mod native {
                 } else {
                     LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
                 };
+                win_panel::init_panel(&self.service, h_icon);
                 self.refresh_status();
                 let mut nid: NotifyIconDataW = std::mem::zeroed();
                 nid.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
@@ -405,7 +331,6 @@ mod native {
                         }
                         WM_TIMER => {
                             if msg.wparam == POLL_TIMER_ID {
-                                self.sync_edge_state();
                                 self.refresh_status();
                                 update_tip(&mut nid, &self.controller);
                             }
@@ -454,6 +379,7 @@ mod native {
                     }
                 }
                 KillTimer(hwnd, POLL_TIMER_ID);
+                win_panel::destroy_panel();
                 if !custom_icon.is_null() {
                     DestroyIcon(custom_icon);
                 }
