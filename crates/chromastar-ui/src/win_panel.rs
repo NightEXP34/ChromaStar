@@ -773,7 +773,7 @@ mod native {
     }
 
     fn draw_pill(hdc: *mut c_void, fonts: &Fonts, r: Rect, text: &str, fg: u32, bg: u32) {
-        round_box(hdc, &r, (r.bottom - r.top), bg, fg);
+        round_box(hdc, &r, r.bottom - r.top, bg, fg);
         draw_text(hdc, fonts.small, fg, text, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -842,18 +842,18 @@ mod native {
         round_box(hdc, &gpu_r, 10, C_CARD, C_BORDER);
 
         draw_text(
-            hdc, &st.fonts.small, C_ACC, "CPU",
+            hdc, st.fonts.small, C_ACC, "CPU",
             &Rect { left: cpu_r.left + sc(10, dpi), top: cpu_r.top + sc(6, dpi), right: cpu_r.right - sc(10, dpi), bottom: cpu_r.top + sc(20, dpi) },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
         draw_text(
-            hdc, &st.fonts.big, if st.model.cpu_temp >= 90 { C_BAD } else { C_TEXT },
+            hdc, st.fonts.big, if st.model.cpu_temp >= 90 { C_BAD } else { C_TEXT },
             &if st.model.online { format!("{}°C", st.model.cpu_temp) } else { "--".into() },
             &Rect { left: cpu_r.left + sc(10, dpi), top: cpu_r.top + sc(20, dpi), right: cpu_r.left + sc(90, dpi), bottom: cpu_r.bottom - sc(8, dpi) },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
         draw_text(
-            hdc, &st.fonts.small, C_MUTE,
+            hdc, st.fonts.small, C_MUTE,
             &format!("{} RPM\n{}% duty", st.model.cpu_rpm, st.model.cpu_duty),
             &Rect { left: cpu_r.left + sc(92, dpi), top: cpu_r.top + sc(24, dpi), right: cpu_r.right - sc(10, dpi), bottom: cpu_r.bottom - sc(6, dpi) },
             DT_RIGHT,
@@ -861,18 +861,18 @@ mod native {
 
         let gpu_label = if st.model.gpu_d3cold { "GPU (D3cold)" } else { "GPU" };
         draw_text(
-            hdc, &st.fonts.small, C_GPU, gpu_label,
+            hdc, st.fonts.small, C_GPU, gpu_label,
             &Rect { left: gpu_r.left + sc(10, dpi), top: gpu_r.top + sc(6, dpi), right: gpu_r.right - sc(10, dpi), bottom: gpu_r.top + sc(20, dpi) },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
         draw_text(
-            hdc, &st.fonts.big, if st.model.gpu_temp >= 90 { C_BAD } else { C_TEXT },
+            hdc, st.fonts.big, if st.model.gpu_temp >= 90 { C_BAD } else { C_TEXT },
             &if st.model.online { format!("{}°C", st.model.gpu_temp) } else { "--".into() },
             &Rect { left: gpu_r.left + sc(10, dpi), top: gpu_r.top + sc(20, dpi), right: gpu_r.left + sc(90, dpi), bottom: gpu_r.bottom - sc(8, dpi) },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
         draw_text(
-            hdc, &st.fonts.small, C_MUTE,
+            hdc, st.fonts.small, C_MUTE,
             &format!("{} RPM\n{}% duty", st.model.gpu_rpm, st.model.gpu_duty),
             &Rect { left: gpu_r.left + sc(92, dpi), top: gpu_r.top + sc(24, dpi), right: gpu_r.right - sc(10, dpi), bottom: gpu_r.bottom - sc(6, dpi) },
             DT_RIGHT,
@@ -913,7 +913,7 @@ mod native {
         round_box(hdc, &toast_r, 6, tbg, C_BORDER);
         draw_text(
             hdc,
-            &st.fonts.small,
+            st.fonts.small,
             tfg,
             tmsg,
             &Rect { left: toast_r.left + sc(8, dpi), top: toast_r.top, right: toast_r.right - sc(8, dpi), bottom: toast_r.bottom },
@@ -1305,7 +1305,7 @@ mod native {
                 st.model.gpu_power_w.map(|v| format!("{:.1} W", v)).unwrap_or_else(|| "--".into()),
             )
         };
-        draw_text(hdc, &st.fonts.body, C_TEXT, &gline,
+        draw_text(hdc, st.fonts.body, C_TEXT, &gline,
             &Rect { left: pad + cp, top: y + sc(30, dpi), right: pad + w - cp, bottom: y + ch - sc(10, dpi) },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         y += ch + sc(10, dpi);
@@ -1326,7 +1326,7 @@ mod native {
         } else {
             st.model.nvram_info.clone()
         };
-        draw_text(hdc, &st.fonts.small, if st.model.pending_mux.is_some() { C_WARN } else { C_MUTE }, &info,
+        draw_text(hdc, st.fonts.small, if st.model.pending_mux.is_some() { C_WARN } else { C_MUTE }, &info,
             &Rect { left: pad + cp, top: y + sc(68, dpi), right: pad + w - cp, bottom: y + ch - sc(8, dpi) },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         y += ch + sc(10, dpi);
@@ -1616,9 +1616,10 @@ mod native {
         let addr = st.service.clone();
         match action {
             Action::SliderOffset => {
-                let u = if st.model.fan_offset < 0 { 256 + st.model.fan_offset } else { st.model.fan_offset };
+                let off = st.model.fan_offset;
+                let u = if off < 0 { 256 + off } else { off };
                 let res = service_post(&addr, "/api/fan/offset", &format!(r#"{{"offset":{}}}"#, u));
-                apply_result(&mut st.model, res, &format!("Fan offset → {:+}%", st.model.fan_offset));
+                apply_result(&mut st.model, res, &format!("Fan offset → {:+}%", off));
             }
             Action::SliderRgbR | Action::SliderRgbG | Action::SliderRgbB => {
                 let [r, g, b] = st.model.rgb_color;
@@ -1626,13 +1627,15 @@ mod native {
                 apply_result(&mut st.model, res, "RGB color updated");
             }
             Action::SliderBright => {
-                let raw = ((st.model.rgb_brightness as u32) * 255 + 50) / 100;
+                let br = st.model.rgb_brightness;
+                let raw = ((br as u32) * 255 + 50) / 100;
                 let res = service_post(&addr, "/api/rgb", &format!(r#"{{"brightness":{}}}"#, raw.min(255)));
-                apply_result(&mut st.model, res, &format!("Brightness → {}%", st.model.rgb_brightness));
+                apply_result(&mut st.model, res, &format!("Brightness → {}%", br));
             }
             Action::SliderEpp => {
-                let res = service_post(&addr, "/api/power/epp", &format!(r#"{{"ac":true,"percent":{}}}"#, st.model.epp));
-                apply_result(&mut st.model, res, &format!("EPP → {}", st.model.epp));
+                let epp = st.model.epp;
+                let res = service_post(&addr, "/api/power/epp", &format!(r#"{{"ac":true,"percent":{}}}"#, epp));
+                apply_result(&mut st.model, res, &format!("EPP → {}", epp));
             }
             Action::CurvePt(_) => {
                 if st.model.curve_target_cpu {
